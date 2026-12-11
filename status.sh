@@ -99,8 +99,52 @@ case "${PROVIDER:-auto}" in
   groq) provider="groq only (${GROQ_MODEL})" ;;
   deepgram) provider="deepgram only (${DEEPGRAM_MODEL})" ;;
   ovh) provider="ovh only (${OVH_MODEL})" ;;
-  *) provider="auto: groq, then deepgram, then ovh" ;;
+  *) provider="auto: ovh, then deepgram, then groq" ;;
 esac
+
+# True inside the quiet hours. The window may cross midnight.
+in_quiet_hours() {
+  local now start end
+  [ "${NIGHT_MODE:-1}" = "1" ] || return 1
+  start=$(printf '%s' "${QUIET_START:-22:00}" | tr -d ': ')
+  end=$(printf '%s' "${QUIET_END:-07:00}" | tr -d ': ')
+  case "$start" in [0-2][0-9][0-5][0-9]) : ;; *) return 1 ;; esac
+  case "$end" in [0-2][0-9][0-5][0-9]) : ;; *) return 1 ;; esac
+  now=$((10#$(date +%H%M)))
+  start=$((10#$start))
+  end=$((10#$end))
+  if [ "$start" -le "$end" ]; then
+    [ "$now" -ge "$start" ] && [ "$now" -lt "$end" ]
+  else
+    [ "$now" -ge "$start" ] || [ "$now" -lt "$end" ]
+  fi
+}
+
+night_text() {
+  local n w
+  if [ "${NIGHT_MODE:-1}" != "1" ]; then
+    echo "off (NIGHT_MODE=0)"
+    return 0
+  fi
+  if ! in_quiet_hours; then
+    echo "on, quiet hours ${QUIET_START}-${QUIET_END}, not in the window now"
+    return 0
+  fi
+  if [ -f "$STATE_DIR/night_awake" ]; then
+    echo "on, quiet hours ${QUIET_START}-${QUIET_END}, speech found: recording normally until ${QUIET_END}"
+    return 0
+  fi
+  n=$(cat "$STATE_DIR/quiet_next_at" 2>/dev/null || echo 0)
+  case "$n" in '' | *[!0-9]*) n=0 ;; esac
+  w=$((n - $(date +%s)))
+  if [ "$n" -eq 0 ]; then
+    echo "on, quiet hours ${QUIET_START}-${QUIET_END}, probe due now"
+  elif [ "$w" -gt 0 ]; then
+    echo "on, quiet hours ${QUIET_START}-${QUIET_END}, next probe in $(human_time "$w")"
+  else
+    echo "on, quiet hours ${QUIET_START}-${QUIET_END}, probe due now"
+  fi
+}
 
 key_ok() {
   [ -r "$1" ] || return 1
@@ -114,7 +158,7 @@ key_ok "$DEEPGRAM_KEY_FILE" && deepgram_key=yes
 
 # Providers that refused their key today are skipped until midnight.
 skipped=""
-for p in groq deepgram ovh; do
+for p in ovh deepgram groq; do
   f="$STATE_DIR/${p}_bad_day"
   if [ -f "$f" ] && [ "$(cat "$f" 2>/dev/null)" = "$day" ]; then
     skipped="$skipped $p"
@@ -165,7 +209,7 @@ fi
 # The next upload goes to the first provider that is ready now.
 next_wait=""
 next_name=""
-for p in groq deepgram ovh; do
+for p in ovh deepgram groq; do
   case "$p" in
     groq) key_ok "$GROQ_KEY_FILE" || continue ;;
     deepgram) key_ok "$DEEPGRAM_KEY_FILE" || continue ;;
@@ -230,6 +274,7 @@ printf '  %-16s %s\n' "sent today:" \
   "groq $(get_count req_groq), deepgram $(get_count req_deepgram), ovh $(get_count req_ovh)"
 printf '  %-16s %s\n' "mode:" "$mode"
 printf '  %-16s %s\n' "chunk length:" "${CHUNK_SECONDS}s"
+printf '  %-16s %s\n' "night mode:" "$(night_text)"
 printf '  %-16s %s\n' "wifi:" "$(wifi_text)"
 printf '  %-16s %s\n' "audio:" "$audio_text"
 

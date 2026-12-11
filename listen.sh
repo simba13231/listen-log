@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 #
 # listen log - records what the phone hears, turns the speech into text
-# with a free speech service (Groq, then Deepgram, then OVH), and sends
+# with a free speech service (OVH, then Deepgram, then Groq), and sends
 # the text to Telegram.
 #
 #   ./listen.sh              start (runs until stopped)
@@ -163,11 +163,12 @@ provider_max_seconds() {
   esac
 }
 
-# The providers to try, in order.
+# The providers to try, in order. OVH is first because it is free and needs
+# no key. It is often rate limited, so a 429 moves the chunk on at once.
 provider_chain() {
   case "$PROVIDER" in
     groq | deepgram | ovh) echo "$PROVIDER" ;;
-    *) echo "groq deepgram ovh" ;;
+    *) echo "ovh deepgram groq" ;;
   esac
 }
 
@@ -314,6 +315,66 @@ sleep_cancellable() {
     [ -f "$STOP_FLAG" ] && return 0
     sleep 1
     i=$((i + 1))
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------- night mode
+
+# True inside the quiet hours. The window may cross midnight.
+in_quiet_hours() {
+  local now start end
+  [ "${NIGHT_MODE:-1}" = "1" ] || return 1
+  start=$(printf '%s' "${QUIET_START:-22:00}" | tr -d ': ')
+  end=$(printf '%s' "${QUIET_END:-07:00}" | tr -d ': ')
+  case "$start" in [0-2][0-9][0-5][0-9]) : ;; *) return 1 ;; esac
+  case "$end" in [0-2][0-9][0-5][0-9]) : ;; *) return 1 ;; esac
+  now=$((10#$(date +%H%M)))
+  start=$((10#$start))
+  end=$((10#$end))
+  if [ "$start" -le "$end" ]; then
+    [ "$now" -ge "$start" ] && [ "$now" -lt "$end" ]
+  else
+    [ "$now" -ge "$start" ] || [ "$now" -lt "$end" ]
+  fi
+}
+
+quiet_probe_seconds() {
+  local s=${QUIET_PROBE_SECONDS:-60} max
+  case "$s" in '' | *[!0-9]*) s=60 ;; esac
+  [ "$s" -ge 5 ] || s=5
+  max=$(provider_max_seconds)
+  [ "$s" -gt "$max" ] && s=$max
+  echo "$s"
+}
+
+quiet_probe_minutes() {
+  local m=${QUIET_PROBE_MINUTES:-15}
+  case "$m" in '' | *[!0-9]*) m=15 ;; esac
+  [ "$m" -ge 1 ] || m=1
+  echo "$m"
+}
+
+quiet_next_at() {
+  local n
+  n=$(cat "$STATE_DIR/quiet_next_at" 2>/dev/null || echo 0)
+  case "$n" in '' | *[!0-9]*) n=0 ;; esac
+  echo "$n"
+}
+
+# Seconds between the probes are counted from now, after the probe ends.
+set_quiet_next() {
+  printf '%s\n' "$(( $(date +%s) + $(quiet_probe_minutes) * 60 ))" \
+    > "$STATE_DIR/quiet_next_at"
+}
+
+sleep_until_epoch() {
+  local target=$1 now left
+  while [ ! -f "$STOP_FLAG" ]; do
+    now=$(date +%s)
+    left=$((target - now))
+    [ "$left" -le 0 ] && return 0
+    if [ "$left" -gt 5 ]; then sleep 5; else sleep "$left"; fi
   done
   return 0
 }
@@ -774,10 +835,12 @@ transcribe_ovh_model() {
     400 | 404 | 422) return 4 ;;
     401 | 403) return 3 ;;
     429)
-      wait=$(wait_from_429 "${OVH_429_WAIT:-60}" "${OVH_MAX_WAIT_SECONDS:-3600}")
+      # OVH is rate limited most of the time. Do not wait long: leave a short
+      # gap and let the next service take this chunk now.
+      wait=$(wait_from_429 "${OVH_429_WAIT:-30}" "${OVH_429_WAIT:-30}")
       mark_provider_wait ovh "$wait"
-      set_last_error "OVH rate limit (HTTP 429), next try in ${wait}s"
-      log "provider: OVH 429, waiting ${wait}s"
+      set_last_error "OVH rate limit (HTTP 429), moved to the next service"
+      log "provider: OVH 429, waiting ${wait}s and using the next service"
       return 5
       ;;
     5?? | 000) return 2 ;;
@@ -787,18 +850,24 @@ transcribe_ovh_model() {
 
 transcribe_groq() {
   local file=$1 type rc size wait
+  local args=()
   have_groq_key || return 3
   type=$(mime_type "$file")
   size=$(file_size "$file")
 
+  args=(-F "file=@${file};type=${type}" -F "model=${GROQ_MODEL}" -F "response_format=json")
+  # With auto, send no language field. Whisper then detects French, English
+  # or a mix of both.
+  if [ "${SPEECH_LANGUAGE:-auto}" != "auto" ]; then
+    args+=(-F "language=${SPEECH_LANGUAGE}")
+  fi
+
   rm -f "$STATE_DIR/last_headers" "$STATE_DIR/last_response.json"
-  say "Upload: $file ($size bytes, $type) to Groq model $GROQ_MODEL"
+  say "Upload: $file ($size bytes, $type) to Groq model $GROQ_MODEL (language ${SPEECH_LANGUAGE:-auto})"
   GROQ_HTTP=$(curl -sS --max-time 300 -D "$STATE_DIR/last_headers" \
     -o "$STATE_DIR/last_response.json" -w '%{http_code}' \
     -H "Authorization: Bearer $GROQ_KEY" \
-    -F "file=@${file};type=${type}" \
-    -F "model=${GROQ_MODEL}" \
-    -F "response_format=json" \
+    "${args[@]}" \
     "$GROQ_URL" 2>>"$LOG_FILE")
   rc=$?
   API_HTTP=$GROQ_HTTP
@@ -834,20 +903,28 @@ transcribe_groq() {
 # Deepgram: the audio goes as the request body, and mip_opt_out=true tells
 # Deepgram not to keep or train on it.
 transcribe_deepgram() {
-  local file=$1 type rc size wait
+  local file=$1 type rc size wait lang
   have_deepgram_key || return 3
   type=$(mime_type "$file")
   size=$(file_size "$file")
 
+  # With auto, Deepgram detects the language of each part of the audio, so a
+  # chunk that mixes French and English still comes out right.
+  if [ "${SPEECH_LANGUAGE:-auto}" = "auto" ]; then
+    lang="detect_language=true"
+  else
+    lang="language=${SPEECH_LANGUAGE}"
+  fi
+
   rm -f "$STATE_DIR/last_headers" "$STATE_DIR/last_response.json"
-  say "Upload: $file ($size bytes, $type) to Deepgram model $DEEPGRAM_MODEL (mip_opt_out=true)"
+  say "Upload: $file ($size bytes, $type) to Deepgram model $DEEPGRAM_MODEL (mip_opt_out=true, ${lang})"
   DEEPGRAM_HTTP=$(curl -sS --max-time 300 -D "$STATE_DIR/last_headers" \
     -o "$STATE_DIR/last_response.json" -w '%{http_code}' \
     -X POST \
     -H "Authorization: Token $DEEPGRAM_KEY" \
     -H "Content-Type: ${type}" \
     --data-binary "@${file}" \
-    "${DEEPGRAM_URL}?model=${DEEPGRAM_MODEL}&smart_format=true&mip_opt_out=true" 2>>"$LOG_FILE")
+    "${DEEPGRAM_URL}?model=${DEEPGRAM_MODEL}&smart_format=true&mip_opt_out=true&${lang}" 2>>"$LOG_FILE")
   rc=$?
   API_HTTP=$DEEPGRAM_HTTP
   add_count "$(date +%F)" requests 1
@@ -879,7 +956,7 @@ transcribe_deepgram() {
   esac
 }
 
-# OVH is the last try. It is rate limited and may not work at all.
+# OVH is the first try. It is rate limited, so a 429 moves on quickly.
 transcribe_ovh() {
   local file=$1 rc
   transcribe_ovh_model "$file" "$OVH_MODEL"
@@ -897,12 +974,13 @@ transcribe_ovh() {
 }
 
 # transcribe_file <file>
-# Tries Groq, then Deepgram, then OVH. Each provider sees the chunk at most
+# Tries OVH, then Deepgram, then Groq. Each provider sees the chunk at most
 # once. A provider that answers 401 or 403 sits out the rest of the day.
 # 0 = text ok (may be empty), 2 = retry later, 4 = every provider refused it
 transcribe_file() {
   local file=$1 p rc attempted=0 refused=0 waiting=0
   TRANSCRIPT=""
+  API_HTTP=0
 
   for p in $(provider_chain); do
     if ! provider_key_ok "$p"; then
@@ -1571,9 +1649,10 @@ listen log - record, transcribe and send what your phone hears.
   ./listen.sh --status     show the status
   ./listen.sh --help       show this help
 
-Settings: config.sh (PROVIDER=auto tries groq, then deepgram, then ovh)
+Settings: config.sh (PROVIDER=auto tries ovh, then deepgram, then groq)
           MODE=instant sends each line at once; MODE=daily sends at 23:00
           ALLOW_CELLULAR=0 uploads on Wi-Fi only
+          NIGHT_MODE=1 records only short probes from QUIET_START to QUIET_END
 Keys:     ~/.tg_token, ~/.groq_key, ~/.deepgram_key (run ./keys.sh)
 EOF
 }
@@ -1612,6 +1691,7 @@ main() {
 
   termux-wake-lock >/dev/null 2>&1
   log "started (pid $$, provider ${PROVIDER}, ${CHUNK_SECONDS}s chunks, mode ${MODE}, digest ${DIGEST_TIME}, cellular ${ALLOW_CELLULAR})"
+  log "night mode ${NIGHT_MODE:-1}: quiet ${QUIET_START:-22:00}-${QUIET_END:-07:00}, ${QUIET_PROBE_SECONDS:-60}s probe every $(quiet_probe_minutes) min"
   cleanup_old_audio
 
   # Remove count files older than two weeks.
@@ -1634,6 +1714,56 @@ main() {
       continue
     fi
     paused_logged=0
+
+    # Night mode: inside the quiet hours, record one probe now and then.
+    # A silent probe is never uploaded. A probe with speech means he is
+    # awake, so normal recording continues until the quiet hours end.
+    if in_quiet_hours; then
+      if [ ! -f "$STATE_DIR/night_awake" ]; then
+        if [ "$(date +%s)" -lt "$(quiet_next_at)" ]; then
+          sleep_until_epoch "$(quiet_next_at)"
+          continue
+        fi
+
+        start=$(date +%s)
+        stamp=$(date -d "@$start" +%Y%m%d-%H%M%S)
+        out="$TMP_DIR/chunk-$stamp.m4a"
+        rec_secs=$(quiet_probe_seconds)
+        say "Night mode: ${rec_secs}s probe at $(date +%H:%M), quiet hours ${QUIET_START}-${QUIET_END}"
+
+        if ! record_chunk "$out" "$rec_secs"; then
+          set_quiet_next
+          sleep_cancellable 30
+          continue
+        fi
+        if ! analyse_audio "$out"; then
+          rm -f "$out"
+          set_quiet_next
+          say "Night mode: probe could not be read, next probe in $(quiet_probe_minutes) min"
+          continue
+        fi
+        if [ "$A_RATIO" != "0" ] && is_mostly_silent; then
+          rm -f "$out"
+          set_quiet_next
+          say "Night mode: no speech in the probe, next probe in $(quiet_probe_minutes) min"
+          continue
+        fi
+
+        say "Night mode: speech in the probe, recording normally until ${QUIET_END}"
+        date +%s > "$STATE_DIR/night_awake"
+        if enqueue_chunk "$out" "$start"; then
+          log "night mode: probe has speech (${A_RATIO} silence, mean ${A_MEAN_DB} dB), recording normally"
+        else
+          rm -f "$out"
+        fi
+        process_queue
+        tg_flush || true
+        check_digest
+        continue
+      fi
+    else
+      rm -f "$STATE_DIR/night_awake" "$STATE_DIR/quiet_next_at"
+    fi
 
     start=$(date +%s)
     stamp=$(date -d "@$start" +%Y%m%d-%H%M%S)

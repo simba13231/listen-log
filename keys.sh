@@ -13,7 +13,7 @@ echo "This writes key files on your phone:"
 echo "  $TG_FILE       (needed to send text to Telegram)"
 echo "  $GROQ_FILE     (optional, first try for transcription)"
 echo "  $DEEPGRAM_FILE (optional, second try for transcription)"
-echo "OVH needs no key and is the last try."
+echo "OVH needs no key and is tried first."
 echo "All files get permission 600 (only Termux can read them)."
 echo
 

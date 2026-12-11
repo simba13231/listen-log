@@ -4,10 +4,10 @@
 # Edit this file, then restart listen log (./listen.sh --stop && ./listen.sh).
 
 # Where the speech goes to be turned into text.
-#   auto     = try Groq, then Deepgram, then OVH (default)
-#   groq     = Groq only. Needs ~/.groq_key.
-#   deepgram = Deepgram only. Needs ~/.deepgram_key.
+#   auto     = try OVH, then Deepgram, then Groq (default)
 #   ovh      = OVH only. Free, no key, but often rate limited.
+#   deepgram = Deepgram only. Needs ~/.deepgram_key.
+#   groq     = Groq only. Needs ~/.groq_key.
 # All three are free and none of them trains on your audio.
 PROVIDER="auto"
 
@@ -21,6 +21,14 @@ MODE="instant"
 # OVH accepts at most 60 seconds of audio per anonymous request, so keep
 # this at 60 or less. The script clamps it, and trims or splits longer audio.
 CHUNK_SECONDS=60
+
+# Spoken language for transcription.
+#   auto = let the service detect it (default). Use this for French and
+#          English, also when they are mixed in one sentence.
+#          Groq gets no language field, so Whisper detects the language.
+#          Deepgram gets detect_language=true.
+#   fr, en, ... = force one language for every chunk.
+SPEECH_LANGUAGE="auto"
 
 # Silence detection.
 # Audio quieter than SILENCE_THRESHOLD_DB counts as silence.
@@ -43,14 +51,29 @@ ALLOW_CELLULAR=0
 # never deleted by this cleanup, because it may not be transcribed yet.
 AUDIO_MAX_AGE_HOURS=24
 
+# Night mode. Between these times the phone does not record all night.
+# It records one short probe, checks it for speech, and waits between probes.
+#   NIGHT_MODE=1 turns it on. 0 = normal recording all night.
+# QUIET_START and QUIET_END are 24-hour HH:MM, phone local time. The window
+# may cross midnight, as it does here.
+NIGHT_MODE=1
+QUIET_START="22:00"
+QUIET_END="07:00"
+# Length of one probe, in seconds. Clamped to the provider limit (60 s).
+# A probe with no speech is deleted. A probe with speech is transcribed.
+QUIET_PROBE_SECONDS=60
+# Minutes to wait after a silent probe before the next probe.
+QUIET_PROBE_MINUTES=15
+
 # Time of the daily Telegram summary, 24-hour HH:MM, phone local time.
 DIGEST_TIME="23:00"
 
 # Telegram chat to send the text to.
 TG_CHAT_ID="8328131204"
 
-# OVH AI Endpoints. Anonymous use needs no key. It is the last try only:
-# the free anonymous quota is often used up, and OVH then answers 429.
+# OVH AI Endpoints. Anonymous use needs no key. It is tried first because
+# it is free. The free anonymous quota is often used up, so OVH answers 429
+# most of the time. That is fine: the chunk moves on to the next service.
 OVH_URL="https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/audio/transcriptions"
 OVH_MODEL="whisper-large-v3"
 OVH_MODEL_FALLBACK="whisper-large-v3-turbo"
@@ -59,12 +82,11 @@ OVH_MAX_SECONDS=60
 # Send at most one request in this many seconds. 31 s stays under the
 # 2-a-minute limit even after a burst.
 OVH_MIN_INTERVAL_SECONDS=31
-# Wait after HTTP 429 when the reply has no Retry-After header.
-OVH_429_WAIT=60
-# Longest wait we accept from a Retry-After header. A very large value
-# would otherwise stop transcription for days.
-OVH_MAX_WAIT_SECONDS=3600
-# Groq: first try when ~/.groq_key exists.
+# Wait after HTTP 429. Keep this short: the chunk is not held back, it goes
+# to the next service at once. This wait only stops OVH from being asked
+# again too soon.
+OVH_429_WAIT=30
+# Groq: last try when ~/.groq_key exists.
 GROQ_URL="https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_MODEL="whisper-large-v3-turbo"
 # Groq accepts at most 10 minutes of audio per request.
