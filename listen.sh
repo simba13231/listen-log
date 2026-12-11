@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 #
 # listen log - records what the phone hears, turns the speech into text
-# with Groq, and sends the day's text to Telegram at night.
+# with the free OVH Whisper API, and sends the day's text to Telegram at night.
 #
 #   ./listen.sh              start (runs until stopped)
 #   ./listen.sh --test 60    record 60 s, transcribe, print the text
@@ -29,8 +29,12 @@ PID_FILE="$STATE_DIR/listen.pid"
 STOP_FLAG="$STATE_DIR/stop"
 
 TRANSCRIPT=""
+API_HTTP=0
+OVH_HTTP=0
 GROQ_HTTP=0
 TG_HTTP=0
+
+PROVIDER=${PROVIDER:-ovh}
 
 # ---------------------------------------------------------------- helpers
 
@@ -94,6 +98,44 @@ human_time() {
   fi
 }
 
+gt() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a > b) }'; }
+
+provider_name() {
+  case "$PROVIDER" in
+    groq) echo "Groq" ;;
+    *) echo "OVH" ;;
+  esac
+}
+
+provider_max_seconds() {
+  case "$PROVIDER" in
+    groq) echo "${GROQ_MAX_SECONDS:-600}" ;;
+    *) echo "${OVH_MAX_SECONDS:-60}" ;;
+  esac
+}
+
+mime_type() {
+  case "$1" in
+    *.mp3) echo audio/mpeg ;;
+    *.ogg) echo audio/ogg ;;
+    *.wav) echo audio/wav ;;
+    *.flac) echo audio/flac ;;
+    *.m4a | *.mp4 | *.aac) echo audio/mp4 ;;
+    *) echo application/octet-stream ;;
+  esac
+}
+
+# Length of an audio file in seconds, as a decimal number. Empty on failure.
+probe_seconds() {
+  local d
+  d=$(ffprobe -v error -show_entries format=duration \
+    -of default=nw=1:nk=1 "$1" 2>/dev/null | head -n 1)
+  case "$d" in
+    '' | *[!0-9.]*) return 1 ;;
+  esac
+  printf '%s\n' "$d"
+}
+
 check_deps() {
   local missing=0 c
   for c in curl jq ffmpeg ffprobe; do
@@ -110,10 +152,16 @@ check_deps() {
   [ "$missing" -eq 0 ] || exit 1
 }
 
+# Sets GROQ_KEY when the key file exists and is not empty.
+have_groq_key() {
+  GROQ_KEY=""
+  [ -r "$GROQ_KEY_FILE" ] || return 1
+  GROQ_KEY=$(tr -d ' \r\n' < "$GROQ_KEY_FILE" 2>/dev/null)
+  [ -n "${GROQ_KEY:-}" ]
+}
+
 load_groq_key() {
-  [ -r "$GROQ_KEY_FILE" ] || die "No Groq key at $GROQ_KEY_FILE. Run ./keys.sh"
-  GROQ_KEY=$(tr -d ' \r\n' < "$GROQ_KEY_FILE")
-  [ -n "$GROQ_KEY" ] || die "The Groq key file is empty. Run ./keys.sh"
+  have_groq_key || die "No Groq key at $GROQ_KEY_FILE. Set PROVIDER=\"ovh\" (no key needed), or run ./keys.sh and paste a Groq key."
 }
 
 load_tg_token() {
@@ -192,7 +240,6 @@ record_chunk() {
 
 # analyse_audio <file> -> A_DURATION, A_SILENT, A_RATIO
 analyse_audio() {
-  local out
   A_DURATION=0
   A_SILENT=0
   A_RATIO=0
@@ -204,6 +251,7 @@ analyse_audio() {
   esac
   if ! awk -v d="$A_DURATION" 'BEGIN { exit !(d > 0) }'; then return 1; fi
 
+  local out
   out=$(ffmpeg -hide_banner -nostats -i "$1" \
     -af "silencedetect=noise=${SILENCE_THRESHOLD_DB}dB:d=${SILENCE_MIN_SECONDS}" \
     -f null - 2>&1)
@@ -241,49 +289,336 @@ enqueue_chunk() {
   return 0
 }
 
-# transcribe_file <file>
-# 0 = text ok (may be empty), 2 = retry later, 3 = key problem,
-# 4 = Groq refused this file
-transcribe_file() {
-  local file=$1 type=audio/mp4 resp="$STATE_DIR/last_response.json" rc
-  case "$file" in
-    *.mp3) type=audio/mpeg ;;
-    *.ogg) type=audio/ogg ;;
-    *.wav) type=audio/wav ;;
-    *.flac) type=audio/flac ;;
-  esac
+queue_bytes() {
+  local total=0 f size
+  for f in "$QUEUE_DIR"/*.m4a; do
+    [ -e "$f" ] || continue
+    size=$(wc -c < "$f" 2>/dev/null || echo 0)
+    total=$((total + size))
+  done
+  echo "$total"
+}
 
-  GROQ_HTTP=$(curl -sS --max-time 300 -o "$resp" -w '%{http_code}' \
+queue_seconds() {
+  local total=0 f s
+  for f in "$QUEUE_DIR"/*.meta; do
+    [ -e "$f" ] || continue
+    IFS='|' read -r _ _ s < "$f"
+    case "${s:-}" in '' | *[!0-9]*) s=0 ;; esac
+    total=$((total + s))
+  done
+  echo "$total"
+}
+
+queue_oldest() {
+  local f
+  for f in "$QUEUE_DIR"/*.meta; do
+    if [ -e "$f" ]; then printf '%s\n' "$f"; return 0; fi
+  done
+  return 1
+}
+
+# Delete the oldest audio while the queue is above its size limits.
+check_queue_limits() {
+  local bytes secs max_bytes max_secs f cut=0
+  max_bytes=${QUEUE_MAX_BYTES:-2000000000}
+  max_secs=${QUEUE_MAX_SECONDS:-172800}
+  [ "$max_bytes" -gt 0 ] || max_bytes=2000000000
+  [ "$max_secs" -gt 0 ] || max_secs=172800
+
+  while :; do
+    bytes=$(queue_bytes)
+    secs=$(queue_seconds)
+    if [ "$bytes" -le "$max_bytes" ] && [ "$secs" -le "$max_secs" ]; then
+      return 0
+    fi
+    f=$(queue_oldest) || return 0
+    log "queue full (${bytes} bytes, ${secs}s): deleted oldest audio $(basename "${f%.meta}")"
+    set_last_error "queue was full; deleted the oldest chunk"
+    rm -f "${f%.meta}.m4a" "$f"
+    cut=$((cut + 1))
+    [ "$cut" -ge 5000 ] && return 0
+  done
+}
+
+# Cut a long chunk into pieces the provider accepts. Each piece becomes its
+# own queue entry with the same day and time, so nothing is lost.
+# split_chunk <name> <day> <hhmm> <duration>
+split_chunk() {
+  local name=$1 day=$2 hhmm=$3 dur=$4 len part=0 start=0 out made=0 secs
+  len=$(provider_max_seconds)
+  len=$((len - 1))
+  [ "$len" -ge 5 ] || len=5
+
+  while awk -v s="$start" -v d="$dur" 'BEGIN { exit !(s < d - 0.5) }'; do
+    part=$((part + 1))
+    out=$(printf '%s-part%02d.m4a' "$name" "$part")
+    ffmpeg -y -hide_banner -loglevel error -ss "$start" -i "$name.m4a" \
+      -t "$len" -vn -ac 1 -ar 44100 -c:a aac -b:a 64k "$out" 2>>"$LOG_FILE"
+    if [ -s "$out" ]; then
+      made=$((made + 1))
+      secs=$(probe_seconds "$out")
+      secs=${secs%.*}
+      [ -n "$secs" ] || secs=0
+      printf '%s|%s|%s\n' "$day" "$hhmm" "$secs" > "${out%.m4a}.meta"
+    else
+      rm -f "$out"
+    fi
+    start=$((start + len))
+  done
+
+  if [ "$made" -gt 0 ]; then
+    rm -f "$name.m4a" "$name.meta"
+    log "queue: split $(basename "$name") into $made part(s) under ${len}s"
+  else
+    log "queue: cannot split $(basename "$name"), kept for retry"
+    set_last_error "cannot split $(basename "$name")"
+  fi
+}
+
+# Make a copy of the audio that is no longer than max_seconds.
+# Prints the path to upload. Returns 1 when it cannot shorten the audio.
+# prepare_upload <audio> <max_seconds>
+prepare_upload() {
+  local audio=$1 max=$2 dur target out
+  dur=$(probe_seconds "$audio") || return 1
+  if ! gt "$dur" "$max"; then
+    printf '%s\n' "$audio"
+    return 0
+  fi
+
+  target=$(awk -v m="$max" 'BEGIN { printf "%.1f", m - 0.5 }')
+  out="$TMP_DIR/upload-$(basename "$audio")"
+  ffmpeg -y -hide_banner -loglevel error -i "$audio" -t "$target" \
+    -vn -ac 1 -ar 44100 -c:a aac -b:a 64k "$out" 2>>"$LOG_FILE"
+  if [ ! -s "$out" ]; then
+    rm -f "$out"
+    return 1
+  fi
+  printf '%s\n' "$out"
+  return 0
+}
+
+# ---------------------------------------------------------------- transcribe
+
+parse_text() {
+  local resp=$1
+  TRANSCRIPT=$(jq -r '.text // empty' "$resp" 2>/dev/null)
+  if [ -z "$TRANSCRIPT" ] && ! jq -e . "$resp" >/dev/null 2>&1; then
+    return 1
+  fi
+  return 0
+}
+
+# Seconds to wait from a Retry-After header, 0 when the header is missing.
+retry_after_seconds() {
+  local h="$STATE_DIR/last_headers"
+  [ -f "$h" ] || { echo 0; return 0; }
+  tr 'A-Z' 'a-z' < "$h" 2>/dev/null | awk '
+    /^retry-after:/ {
+      v = $2
+      gsub("\r", "", v)
+      if (v ~ /^[0-9]+$/) { print v; exit }
+    }' | head -n 1
+}
+
+# True when the 31 s pacing window has passed and no 429 wait is active.
+wait_for_ovh_slot() {
+  local now next
+  now=$(date +%s)
+  next=$(cat "$STATE_DIR/ovh_next_at" 2>/dev/null || echo 0)
+  case "$next" in '' | *[!0-9]*) next=0 ;; esac
+  [ "$now" -ge "$next" ]
+}
+
+# mark_ovh_request <seconds>: block OVH requests for this long.
+mark_ovh_request() {
+  local secs=${1:-31}
+  [ "$secs" -gt 0 ] || secs=31
+  printf '%s\n' "$(($(date +%s) + secs))" > "$STATE_DIR/ovh_next_at"
+}
+
+mark_ovh_down() {
+  [ -f "$STATE_DIR/ovh_down_since" ] || date +%s > "$STATE_DIR/ovh_down_since"
+}
+
+clear_ovh_down() {
+  rm -f "$STATE_DIR/ovh_down_since"
+}
+
+ovh_down_seconds() {
+  local since now
+  since=$(cat "$STATE_DIR/ovh_down_since" 2>/dev/null || echo 0)
+  case "$since" in '' | *[!0-9]*) since=0 ;; esac
+  now=$(date +%s)
+  [ "$since" -gt 0 ] || { echo 0; return 0; }
+  echo $((now - since))
+}
+
+# one OVH request
+# 0 ok, 2 network or server problem, 4 refused, 5 maybe the model name,
+# 6 blocked, 7 rate limited
+transcribe_ovh_model() {
+  local file=$1 model=$2 type rc
+  type=$(mime_type "$file")
+
+  rm -f "$STATE_DIR/last_headers"
+  OVH_HTTP=$(curl -sS --max-time 180 -D "$STATE_DIR/last_headers" \
+    -o "$STATE_DIR/last_response.json" -w '%{http_code}' \
+    -F "file=@${file};type=${type}" \
+    -F "model=${model}" \
+    -F "response_format=json" \
+    "$OVH_URL" 2>>"$LOG_FILE")
+  rc=$?
+  API_HTTP=$OVH_HTTP
+  add_count "$(date +%F)" requests 1
+
+  if [ "$rc" -ne 0 ]; then
+    OVH_HTTP=0
+    API_HTTP=0
+    return 2
+  fi
+
+  mark_ovh_request "${OVH_MIN_INTERVAL_SECONDS:-31}"
+
+  case "$OVH_HTTP" in
+    200)
+      parse_text "$STATE_DIR/last_response.json" || return 2
+      return 0
+      ;;
+    400 | 404 | 422) return 5 ;;
+    401 | 403) return 6 ;;
+    429) return 7 ;;
+    5??) return 2 ;;
+    *) return 4 ;;
+  esac
+}
+
+transcribe_groq() {
+  local file=$1 type rc
+  type=$(mime_type "$file")
+
+  GROQ_HTTP=$(curl -sS --max-time 300 -o "$STATE_DIR/last_response.json" \
+    -w '%{http_code}' \
     -H "Authorization: Bearer $GROQ_KEY" \
     -F "file=@${file};type=${type}" \
     -F "model=${GROQ_MODEL}" \
     -F "response_format=json" \
     "$GROQ_URL" 2>>"$LOG_FILE")
   rc=$?
-  TRANSCRIPT=""
+  API_HTTP=$GROQ_HTTP
+  add_count "$(date +%F)" requests 1
 
   if [ "$rc" -ne 0 ]; then
     GROQ_HTTP=0
+    API_HTTP=0
     return 2
   fi
 
   case "$GROQ_HTTP" in
     200)
-      TRANSCRIPT=$(jq -r '.text // empty' "$resp" 2>/dev/null)
-      if [ -z "$TRANSCRIPT" ] && ! jq -e . "$resp" >/dev/null 2>&1; then
-        return 2
-      fi
+      parse_text "$STATE_DIR/last_response.json" || return 2
       return 0
       ;;
-    429) return 2 ;;
+    429 | 5?? | 000) return 2 ;;
     401 | 403) return 3 ;;
-    5?? | 000) return 2 ;;
     *) return 4 ;;
   esac
 }
 
+groq_backup_ok() {
+  local dur
+  have_groq_key || return 1
+  dur=$(probe_seconds "$1") || return 1
+  ! gt "$dur" "${GROQ_MAX_SECONDS:-600}"
+}
+
+transcribe_groq_backup() {
+  log "queue: using the Groq backup for $(basename "$1")"
+  transcribe_groq "$1"
+}
+
+transcribe_ovh() {
+  local file=$1 rc wait down
+  transcribe_ovh_model "$file" "$OVH_MODEL"
+  rc=$?
+
+  if [ "$rc" -eq 5 ]; then
+    log "queue: OVH rejected model ${OVH_MODEL} (HTTP ${OVH_HTTP}), trying ${OVH_MODEL_FALLBACK}"
+    transcribe_ovh_model "$file" "$OVH_MODEL_FALLBACK"
+    rc=$?
+    if [ "$rc" -eq 5 ]; then
+      set_last_error "OVH rejected both model names (HTTP ${OVH_HTTP})"
+      log "queue: OVH rejected both model names, chunk kept in queue"
+      return 4
+    fi
+  fi
+
+  case "$rc" in
+    0)
+      clear_ovh_down
+      return 0
+      ;;
+    4) return 4 ;;
+    6)
+      mark_ovh_down
+      set_last_error "OVH blocked the request (HTTP ${OVH_HTTP}), audio kept in queue"
+      return 2
+      ;;
+    7)
+      wait=$(retry_after_seconds)
+      case "$wait" in '' | *[!0-9]*) wait=0 ;; esac
+      [ "$wait" -gt 0 ] || wait=${OVH_429_WAIT:-60}
+      if [ "$wait" -gt "${OVH_MAX_WAIT_SECONDS:-3600}" ]; then
+        log "queue: OVH sent Retry-After ${wait}s, capping the wait at ${OVH_MAX_WAIT_SECONDS:-3600}s"
+        wait=${OVH_MAX_WAIT_SECONDS:-3600}
+      fi
+      mark_ovh_request "$wait"
+      set_last_error "OVH rate limit (HTTP 429), next try in ${wait}s"
+      log "queue: OVH 429, waiting ${wait}s before the next request"
+      if groq_backup_ok "$file"; then
+        transcribe_groq_backup "$file"
+        return $?
+      fi
+      return 2
+      ;;
+    *)
+      mark_ovh_down
+      down=$(ovh_down_seconds)
+      if [ "$down" -ge "$(( ${OVH_DOWN_MINUTES:-3} * 60 ))" ] && groq_backup_ok "$file"; then
+        transcribe_groq_backup "$file"
+        return $?
+      fi
+      set_last_error "OVH is not reachable (HTTP ${OVH_HTTP:-none}), audio kept in queue"
+      return 2
+      ;;
+  esac
+}
+
+# transcribe_file <file>
+# 0 = text ok (may be empty), 2 = retry later, 3 = key problem,
+# 4 = the service refused this file
+transcribe_file() {
+  local file=$1
+  TRANSCRIPT=""
+
+  if [ "$PROVIDER" = "groq" ]; then
+    if ! have_groq_key; then
+      set_last_error "no Groq key at $GROQ_KEY_FILE"
+      return 3
+    fi
+    transcribe_groq "$file"
+    return $?
+  fi
+
+  transcribe_ovh "$file"
+}
+
 process_queue() {
-  local meta name audio day hhmm upload size rc text today
+  local meta name audio day hhmm secs upload size rc today max_seconds dur text
+  today=$(date +%F)
+  check_queue_limits
+
   for meta in "$QUEUE_DIR"/*.meta; do
     [ -e "$meta" ] || return 0
     name=${meta%.meta}
@@ -294,25 +629,42 @@ process_queue() {
       continue
     fi
 
-    IFS='|' read -r day hhmm _ < "$meta"
-    today=$(date +%F)
+    IFS='|' read -r day hhmm secs < "$meta"
 
-    if [ "$(get_count "$today" requests)" -ge "$MAX_REQUESTS_PER_DAY" ]; then
+    if [ "${MAX_REQUESTS_PER_DAY:-0}" -gt 0 ] &&
+      [ "$(get_count "$today" requests)" -ge "$MAX_REQUESTS_PER_DAY" ]; then
       log "queue: daily request budget reached, $(queue_count) chunk(s) wait for tomorrow"
       return 0
     fi
 
-    upload="$audio"
-    size=$(wc -c < "$audio" 2>/dev/null || echo 0)
+    max_seconds=$(provider_max_seconds)
+    dur=$(probe_seconds "$audio")
+    if [ -z "$dur" ]; then
+      log "queue: cannot read $(basename "$audio"), kept for retry"
+      set_last_error "cannot read $(basename "$audio")"
+      return 0
+    fi
+
+    # Chunks from an older version (or a longer setting) are cut into pieces.
+    if gt "$dur" "$((max_seconds + 5))"; then
+      split_chunk "$name" "$day" "$hhmm" "$dur"
+      return 0
+    fi
+
+    upload=$(prepare_upload "$audio" "$max_seconds") || {
+      log "queue: cannot shorten $(basename "$audio") to ${max_seconds}s, kept for retry"
+      set_last_error "cannot shorten $(basename "$audio")"
+      return 0
+    }
+
+    size=$(wc -c < "$upload" 2>/dev/null || echo 0)
     if [ "$size" -gt "$MAX_UPLOAD_BYTES" ]; then
-      ffmpeg -y -hide_banner -loglevel error -i "$audio" -vn -ac 1 -ar 16000 \
+      ffmpeg -y -hide_banner -loglevel error -i "$upload" -vn -ac 1 -ar 16000 \
         -b:a 32k "$TMP_DIR/upload.mp3" 2>>"$LOG_FILE"
-      if [ -s "$TMP_DIR/upload.mp3" ]; then
-        upload="$TMP_DIR/upload.mp3"
-      fi
+      [ -s "$TMP_DIR/upload.mp3" ] && upload="$TMP_DIR/upload.mp3"
       if [ "$(wc -c < "$upload" 2>/dev/null || echo 0)" -gt "$MAX_UPLOAD_BYTES" ]; then
         log "queue: $(basename "$audio") is still too big, moved to $FAILED_DIR"
-        set_last_error "$(basename "$audio") is bigger than 25 MB"
+        set_last_error "$(basename "$audio") is bigger than $((MAX_UPLOAD_BYTES / 1000000)) MB"
         mkdir -p "$FAILED_DIR"
         mv -f "$audio" "$FAILED_DIR/" 2>/dev/null
         mv -f "$meta" "$FAILED_DIR/" 2>/dev/null
@@ -321,9 +673,17 @@ process_queue() {
       fi
     fi
 
+    # One OVH request every 31 s. Leave the rest for the next loop.
+    if [ "$PROVIDER" = "ovh" ] && ! wait_for_ovh_slot; then
+      [ "$upload" != "$audio" ] && rm -f "$upload"
+      rm -f "$TMP_DIR/upload.mp3"
+      return 0
+    fi
+
     transcribe_file "$upload"
     rc=$?
-    add_count "$today" requests 1
+
+    if [ "$upload" != "$audio" ]; then rm -f "$upload"; fi
     rm -f "$TMP_DIR/upload.mp3"
 
     case "$rc" in
@@ -334,7 +694,7 @@ process_queue() {
           printf '%s %s\n' "$hhmm" "$text" >> "$DATA_DIR/$day.txt"
           add_count "$day" transcribed 1
         else
-          log "queue: Groq heard no speech in $(basename "$audio")"
+          log "queue: $(provider_name) heard no speech in $(basename "$audio"), no line added"
         fi
         if [ "${KEEP_AUDIO:-0}" = "1" ]; then
           mkdir -p "$DATA_DIR/audio/$day"
@@ -346,8 +706,8 @@ process_queue() {
         log "queue: transcribed $hhmm $day -> $day.txt"
         ;;
       2)
-        set_last_error "Groq HTTP ${GROQ_HTTP:-none}: audio kept in queue, will retry"
-        log "queue: HTTP ${GROQ_HTTP:-none} for $(basename "$audio"), kept for retry"
+        set_last_error "$(provider_name) HTTP ${API_HTTP:-none}: audio kept in queue, will retry"
+        log "queue: HTTP ${API_HTTP:-none} for $(basename "$audio"), kept for retry"
         return 0
         ;;
       3)
@@ -356,8 +716,8 @@ process_queue() {
         return 0
         ;;
       *)
-        set_last_error "Groq refused $(basename "$audio") (HTTP ${GROQ_HTTP}), moved to $FAILED_DIR"
-        log "queue: HTTP ${GROQ_HTTP} for $(basename "$audio"), moved to $FAILED_DIR"
+        set_last_error "$(provider_name) refused $(basename "$audio") (HTTP ${API_HTTP}), moved to $FAILED_DIR"
+        log "queue: HTTP ${API_HTTP} for $(basename "$audio"), moved to $FAILED_DIR"
         mkdir -p "$FAILED_DIR"
         mv -f "$audio" "$FAILED_DIR/" 2>/dev/null
         mv -f "$meta" "$FAILED_DIR/" 2>/dev/null
@@ -493,15 +853,27 @@ check_previous_day() {
 # ---------------------------------------------------------------- test
 
 run_test() {
-  local secs=${1:-60} out start rc left today
+  local secs=${1:-60} out start rc today max_seconds upload wait
   case "$secs" in
     '' | *[!0-9]*) die "--test needs seconds, for example: ./listen.sh --test 60" ;;
   esac
   [ "$secs" -ge 5 ] || die "--test needs at least 5 seconds"
 
   check_deps
-  load_groq_key
+  case "$PROVIDER" in
+    ovh | groq) : ;;
+    *) die "PROVIDER must be ovh or groq in config.sh" ;;
+  esac
+  if [ "$PROVIDER" = "groq" ]; then
+    load_groq_key
+  fi
   mkdir -p "$DATA_DIR" "$TMP_DIR" "$STATE_DIR" "$QUEUE_DIR" "$FAILED_DIR"
+
+  max_seconds=$(provider_max_seconds)
+  if [ "$secs" -gt "$max_seconds" ]; then
+    echo "A chunk may be only ${max_seconds} seconds. Recording ${max_seconds} seconds."
+    secs=$max_seconds
+  fi
 
   out="$TMP_DIR/test-$(date +%Y%m%d-%H%M%S).m4a"
   start=$(date +%s)
@@ -522,23 +894,29 @@ run_test() {
     echo "Normal mode would skip this chunk as silence. Transcribing anyway."
   fi
 
-  echo "Transcribing with Groq..."
+  if [ "$PROVIDER" = "ovh" ] && ! wait_for_ovh_slot; then
+    wait=$(($(cat "$STATE_DIR/ovh_next_at" 2>/dev/null || echo 0) - $(date +%s)))
+    [ "$wait" -gt 0 ] && [ "$wait" -le 60 ] || wait=31
+    echo "Waiting ${wait}s for the OVH rate limit (2 requests a minute)..."
+    sleep "$wait"
+  fi
+
+  echo "Transcribing with $(provider_name)..."
   transcribe_file "$out"
   rc=$?
   today=$(date +%F)
-  add_count "$today" requests 1
 
   case "$rc" in
     0)
       if [ -n "$TRANSCRIPT" ]; then
         printf '\n--- text ---\n%s\n------------\n' "$TRANSCRIPT"
       else
-        echo "Groq heard no speech in this recording."
+        echo "$(provider_name) heard no speech in this recording."
       fi
       ;;
     2)
       rm -f "$out"
-      die "Groq or the network failed (HTTP ${GROQ_HTTP:-none}). Try again in a minute."
+      die "$(provider_name) or the network failed (HTTP ${API_HTTP:-none}). Try again in a minute."
       ;;
     3)
       rm -f "$out"
@@ -546,14 +924,18 @@ run_test() {
       ;;
     *)
       rm -f "$out"
-      die "Groq refused the file (HTTP ${GROQ_HTTP}). See $LOG_FILE"
+      die "$(provider_name) refused the file (HTTP ${API_HTTP}). See $LOG_FILE"
       ;;
   esac
 
   rm -f "$out"
-  left=$((MAX_REQUESTS_PER_DAY - $(get_count "$today" requests)))
-  echo
-  echo "Requests left today: $left of $MAX_REQUESTS_PER_DAY"
+  if [ "${MAX_REQUESTS_PER_DAY:-0}" -gt 0 ]; then
+    echo
+    echo "Requests left today: $((MAX_REQUESTS_PER_DAY - $(get_count "$today" requests))) of $MAX_REQUESTS_PER_DAY"
+  else
+    echo
+    echo "Requests today: $(get_count "$today" requests) (no daily cap)"
+  fi
   echo "Test audio deleted. Nothing was added to your day file."
 }
 
@@ -604,16 +986,22 @@ listen log - record, transcribe and send what your phone hears.
   ./listen.sh --status     show the status
   ./listen.sh --help       show this help
 
-Settings: config.sh
-Keys:     ~/.groq_key and ~/.tg_token (use ./keys.sh)
+Settings: config.sh (PROVIDER=ovh is free and needs no key)
+Keys:     ~/.tg_token, and ~/.groq_key only for the optional Groq backup
 EOF
 }
 
 main() {
-  local start stamp out rec_secs used left paused_logged=0 old
+  local start stamp out rec_secs used left paused_logged=0 old max_seconds
 
   check_deps
-  load_groq_key
+  case "$PROVIDER" in
+    ovh | groq) : ;;
+    *) die "PROVIDER must be ovh or groq in config.sh" ;;
+  esac
+  if [ "$PROVIDER" = "groq" ]; then
+    load_groq_key
+  fi
   load_tg_token
   mkdir -p "$DATA_DIR" "$QUEUE_DIR" "$TMP_DIR" "$FAILED_DIR" "$STATE_DIR"
   rm -f "$TMP_DIR"/*
@@ -632,7 +1020,7 @@ main() {
   trap 'on_exit; exit 0' INT TERM HUP
 
   termux-wake-lock >/dev/null 2>&1
-  log "started (pid $$, ${CHUNK_SECONDS}s chunks, digest ${DIGEST_TIME})"
+  log "started (pid $$, provider ${PROVIDER}, ${CHUNK_SECONDS}s chunks, digest ${DIGEST_TIME})"
 
   # Remove count files older than two weeks.
   find "$STATE_DIR" -maxdepth 1 -type f -mtime +14 -delete 2>/dev/null
@@ -643,7 +1031,8 @@ main() {
     check_digest
 
     used=$(get_count "$(date +%F)" audio_seconds)
-    if [ "$used" -ge "$MAX_AUDIO_SECONDS_PER_DAY" ]; then
+    if [ "${MAX_AUDIO_SECONDS_PER_DAY:-0}" -gt 0 ] &&
+      [ "$used" -ge "$MAX_AUDIO_SECONDS_PER_DAY" ]; then
       if [ "$paused_logged" -eq 0 ]; then
         log "daily audio budget reached (${used}s of ${MAX_AUDIO_SECONDS_PER_DAY}s), recording paused until midnight"
         paused_logged=1
@@ -656,10 +1045,14 @@ main() {
     start=$(date +%s)
     stamp=$(date -d "@$start" +%Y%m%d-%H%M%S)
     out="$TMP_DIR/chunk-$stamp.m4a"
+    max_seconds=$(provider_max_seconds)
     rec_secs=$CHUNK_SECONDS
-    left=$((MAX_AUDIO_SECONDS_PER_DAY - used))
-    if [ "$rec_secs" -gt "$left" ] && [ "$left" -ge 30 ]; then
-      rec_secs=$left
+    if [ "$rec_secs" -gt "$max_seconds" ]; then rec_secs=$max_seconds; fi
+    if [ "${MAX_AUDIO_SECONDS_PER_DAY:-0}" -gt 0 ]; then
+      left=$((MAX_AUDIO_SECONDS_PER_DAY - used))
+      if [ "$rec_secs" -gt "$left" ] && [ "$left" -ge 30 ]; then
+        rec_secs=$left
+      fi
     fi
 
     if ! record_chunk "$out" "$rec_secs"; then
@@ -668,7 +1061,7 @@ main() {
     fi
 
     if ! analyse_audio "$out"; then
-      log "cannot read $out, sending it to Groq anyway"
+      log "cannot read $out, sending it to $(provider_name) anyway"
     fi
 
     if [ "$A_RATIO" != "0" ] && is_mostly_silent; then
