@@ -8,7 +8,7 @@ set -u
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$SCRIPT_DIR/config.sh"
 
-mkdir -p "$DATA_DIR" "$DATA_DIR/queue" "$DATA_DIR/tmp" "$DATA_DIR/failed" "$DATA_DIR/state"
+mkdir -p "$DATA_DIR" "$DATA_DIR/queue" "$DATA_DIR/tmp" "$DATA_DIR/failed" "$DATA_DIR/state" "$DATA_DIR/tgqueue"
 chmod +x "$SCRIPT_DIR/listen.sh" "$SCRIPT_DIR/status.sh" "$SCRIPT_DIR/keys.sh" 2>/dev/null
 
 BOOT_DIR="$HOME/.termux/boot"

@@ -1,3 +1,5 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034
 # listen log - settings.
 # Edit this file, then restart listen log (./listen.sh --stop && ./listen.sh).
 
@@ -5,6 +7,12 @@
 #   ovh  = OVH AI Endpoints. Free, no account, no key, no card.
 #   groq = Groq. Needs ~/.groq_key and has a small free daily quota.
 PROVIDER="ovh"
+
+# When to send the text to Telegram.
+#   instant = send each chunk's text as soon as it is ready (default)
+#   daily   = send the whole day's text at DIGEST_TIME
+# In both modes a short summary goes out at DIGEST_TIME.
+MODE="instant"
 
 # Length of one recording chunk, in seconds. 60 = 1 minute.
 # OVH accepts at most 60 seconds of audio per anonymous request, so keep
@@ -20,13 +28,22 @@ SILENCE_MIN_SECONDS=2
 SILENCE_RATIO=0.90
 
 # 1 = keep the audio file after a good transcription.
-# 0 = delete the audio file after a good transcription.
+# 0 = delete the audio file after the text is saved and sent (default).
 KEEP_AUDIO=0
 
-# Time of the daily Telegram message, 24-hour HH:MM, phone local time.
+# 1 = upload over mobile data too. 0 = upload only on Wi-Fi (default).
+# Recording always works; only uploads wait for Wi-Fi.
+ALLOW_CELLULAR=0
+
+# Audio files left in tmp/, failed/ or the kept-audio folder that are older
+# than this many hours are deleted when listen log starts. Queue audio is
+# never deleted by this cleanup, because it may not be transcribed yet.
+AUDIO_MAX_AGE_HOURS=24
+
+# Time of the daily Telegram summary, 24-hour HH:MM, phone local time.
 DIGEST_TIME="23:00"
 
-# Telegram chat to send the daily text to.
+# Telegram chat to send the text to.
 TG_CHAT_ID="8328131204"
 
 # OVH AI Endpoints. Anonymous use needs no key.

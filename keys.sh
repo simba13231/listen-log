@@ -8,7 +8,7 @@ GROQ_FILE="$HOME/.groq_key"
 TG_FILE="$HOME/.tg_token"
 
 echo "This writes key files on your phone:"
-echo "  $TG_FILE   (needed for the daily Telegram message)"
+echo "  $TG_FILE   (needed to send text to Telegram)"
 echo "  $GROQ_FILE (only for the optional Groq backup)"
 echo "Both get permission 600 (only Termux can read them)."
 echo
@@ -27,7 +27,7 @@ if [ -n "$tg" ]; then
 elif [ -f "$TG_FILE" ]; then
   echo "Kept the existing $TG_FILE"
 else
-  echo "No Telegram token. The daily message will not work until you run this again."
+  echo "No Telegram token. Telegram messages will not work until you run this again."
 fi
 echo
 
