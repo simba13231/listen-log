@@ -1,7 +1,8 @@
 #!/data/data/com.termux/files/usr/bin/bash
 #
 # listen log - records what the phone hears, turns the speech into text
-# with the free OVH Whisper API, and sends the text to Telegram.
+# with a free speech service (Groq, then Deepgram, then OVH), and sends
+# the text to Telegram.
 #
 #   ./listen.sh              start (runs until stopped)
 #   ./listen.sh --test 60    record 60 s, transcribe, print every step
@@ -33,7 +34,9 @@ TRANSCRIPT=""
 API_HTTP=0
 OVH_HTTP=0
 GROQ_HTTP=0
+DEEPGRAM_HTTP=0
 TG_HTTP=0
+LAST_PROVIDER=""
 
 PROVIDER=${PROVIDER:-ovh}
 MODE=${MODE:-instant}
@@ -139,18 +142,86 @@ human_bytes() {
 
 gt() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a > b) }'; }
 
-provider_name() {
-  case "$PROVIDER" in
+provider_label() {
+  case "$1" in
     groq) echo "Groq" ;;
+    deepgram) echo "Deepgram" ;;
     *) echo "OVH" ;;
   esac
 }
 
+# Name of the provider that made the last request.
+provider_name() { provider_label "${LAST_PROVIDER:-ovh}"; }
+
+# Longest audio a provider accepts. In auto mode the smallest limit wins,
+# so every provider in the chain can take the chunk.
 provider_max_seconds() {
   case "$PROVIDER" in
     groq) echo "${GROQ_MAX_SECONDS:-600}" ;;
+    deepgram) echo "${DEEPGRAM_MAX_SECONDS:-600}" ;;
     *) echo "${OVH_MAX_SECONDS:-60}" ;;
   esac
+}
+
+# The providers to try, in order.
+provider_chain() {
+  case "$PROVIDER" in
+    groq | deepgram | ovh) echo "$PROVIDER" ;;
+    *) echo "groq deepgram ovh" ;;
+  esac
+}
+
+key_file_ok() {
+  local k
+  [ -r "$1" ] || return 1
+  k=$(tr -d ' \r\n' < "$1" 2>/dev/null)
+  [ -n "$k" ]
+}
+
+provider_key_ok() {
+  case "$1" in
+    groq) key_file_ok "$GROQ_KEY_FILE" ;;
+    deepgram) key_file_ok "$DEEPGRAM_KEY_FILE" ;;
+    *) return 0 ;;
+  esac
+}
+
+any_provider_key() {
+  local p
+  for p in $(provider_chain); do
+    provider_key_ok "$p" && return 0
+  done
+  return 1
+}
+
+# A provider that answered 401 or 403 is not tried again today.
+provider_bad_today() {
+  local f="$STATE_DIR/$1_bad_day"
+  [ -f "$f" ] || return 1
+  [ "$(cat "$f" 2>/dev/null)" = "$(date +%F)" ]
+}
+
+mark_provider_bad() {
+  mkdir -p "$STATE_DIR"
+  date +%F > "$STATE_DIR/$1_bad_day"
+  log "provider: $(provider_label "$1") refused the key, no more tries today"
+}
+
+# Seconds left before a provider may be asked again. 0 means now.
+provider_wait_left() {
+  local next now
+  next=$(cat "$STATE_DIR/$1_next_at" 2>/dev/null || echo 0)
+  case "$next" in '' | *[!0-9]*) next=0 ;; esac
+  now=$(date +%s)
+  if [ "$next" -le "$now" ]; then echo 0; else echo $((next - now)); fi
+}
+
+# mark_provider_wait <provider> <seconds>
+mark_provider_wait() {
+  local p=$1 secs=${2:-60}
+  [ "$secs" -gt 0 ] || secs=60
+  mkdir -p "$STATE_DIR"
+  printf '%s\n' "$(( $(date +%s) + secs ))" > "$STATE_DIR/${p}_next_at"
 }
 
 mime_type() {
@@ -203,8 +274,20 @@ have_groq_key() {
   [ -n "${GROQ_KEY:-}" ]
 }
 
-load_groq_key() {
-  have_groq_key || die "No Groq key at $GROQ_KEY_FILE. Set PROVIDER=\"ovh\" (no key needed), or run ./keys.sh and paste a Groq key."
+# Sets DEEPGRAM_KEY the same way.
+have_deepgram_key() {
+  DEEPGRAM_KEY=""
+  [ -r "$DEEPGRAM_KEY_FILE" ] || return 1
+  DEEPGRAM_KEY=$(tr -d ' \r\n' < "$DEEPGRAM_KEY_FILE" 2>/dev/null)
+  [ -n "${DEEPGRAM_KEY:-}" ]
+}
+
+# One plain line that says which keys were found.
+key_summary() {
+  local groq=no deepgram=no
+  have_groq_key && groq=yes
+  have_deepgram_key && deepgram=yes
+  printf 'Keys: Groq %s, Deepgram %s (OVH needs no key)\n' "$groq" "$deepgram"
 }
 
 load_tg_token() {
@@ -597,6 +680,16 @@ parse_text() {
   return 0
 }
 
+parse_deepgram_text() {
+  local resp=$1
+  TRANSCRIPT=$(jq -r '.results.channels[0].alternatives[0].transcript // empty' \
+    "$resp" 2>/dev/null)
+  if [ -z "$TRANSCRIPT" ] && ! jq -e . "$resp" >/dev/null 2>&1; then
+    return 1
+  fi
+  return 0
+}
+
 # Seconds to wait from a Retry-After header, 0 when the header is missing.
 retry_after_seconds() {
   local h="$STATE_DIR/last_headers"
@@ -609,37 +702,29 @@ retry_after_seconds() {
     }' | head -n 1
 }
 
-# True when the 31 s pacing window has passed and no 429 wait is active.
+# True when the OVH pacing window has passed and no 429 wait is active.
 wait_for_ovh_slot() {
-  local now next
-  now=$(date +%s)
-  next=$(cat "$STATE_DIR/ovh_next_at" 2>/dev/null || echo 0)
-  case "$next" in '' | *[!0-9]*) next=0 ;; esac
-  [ "$now" -ge "$next" ]
+  [ "$(provider_wait_left ovh)" -eq 0 ]
 }
 
 # mark_ovh_request <seconds>: block OVH requests for this long.
 mark_ovh_request() {
-  local secs=${1:-31}
-  [ "$secs" -gt 0 ] || secs=31
-  printf '%s\n' "$(($(date +%s) + secs))" > "$STATE_DIR/ovh_next_at"
+  mark_provider_wait ovh "${1:-31}"
 }
 
-mark_ovh_down() {
-  [ -f "$STATE_DIR/ovh_down_since" ] || date +%s > "$STATE_DIR/ovh_down_since"
-}
-
-clear_ovh_down() {
-  rm -f "$STATE_DIR/ovh_down_since"
-}
-
-ovh_down_seconds() {
-  local since now
-  since=$(cat "$STATE_DIR/ovh_down_since" 2>/dev/null || echo 0)
-  case "$since" in '' | *[!0-9]*) since=0 ;; esac
-  now=$(date +%s)
-  [ "$since" -gt 0 ] || { echo 0; return 0; }
-  echo $((now - since))
+# Wait time from a 429: the Retry-After header, or the provider default.
+# wait_from_429 <default> <longest>
+wait_from_429() {
+  local def=$1 max=$2 wait
+  wait=$(retry_after_seconds)
+  case "$wait" in '' | *[!0-9]*) wait=0 ;; esac
+  [ "$wait" -gt 0 ] || wait=$def
+  [ "$max" -gt 0 ] || max=3600
+  if [ "$wait" -gt "$max" ]; then
+    log "provider: Retry-After ${wait}s is too long, capping at ${max}s"
+    wait=$max
+  fi
+  echo "$wait"
 }
 
 show_reply() {
@@ -653,10 +738,9 @@ show_reply() {
 }
 
 # one OVH request
-# 0 ok, 2 network or server problem, 4 refused, 5 maybe the model name,
-# 6 blocked, 7 rate limited
+# 0 ok, 2 network or server problem, 3 key refused, 4 refused, 5 rate limited
 transcribe_ovh_model() {
-  local file=$1 model=$2 type rc size
+  local file=$1 model=$2 type rc size wait
   type=$(mime_type "$file")
   size=$(file_size "$file")
 
@@ -687,23 +771,30 @@ transcribe_ovh_model() {
       parse_text "$STATE_DIR/last_response.json" || return 2
       return 0
       ;;
-    400 | 404 | 422) return 5 ;;
-    401 | 403) return 6 ;;
-    429) return 7 ;;
-    5??) return 2 ;;
+    400 | 404 | 422) return 4 ;;
+    401 | 403) return 3 ;;
+    429)
+      wait=$(wait_from_429 "${OVH_429_WAIT:-60}" "${OVH_MAX_WAIT_SECONDS:-3600}")
+      mark_provider_wait ovh "$wait"
+      set_last_error "OVH rate limit (HTTP 429), next try in ${wait}s"
+      log "provider: OVH 429, waiting ${wait}s"
+      return 5
+      ;;
+    5?? | 000) return 2 ;;
     *) return 4 ;;
   esac
 }
 
 transcribe_groq() {
-  local file=$1 type rc size
+  local file=$1 type rc size wait
+  have_groq_key || return 3
   type=$(mime_type "$file")
   size=$(file_size "$file")
 
-  rm -f "$STATE_DIR/last_response.json"
+  rm -f "$STATE_DIR/last_headers" "$STATE_DIR/last_response.json"
   say "Upload: $file ($size bytes, $type) to Groq model $GROQ_MODEL"
-  GROQ_HTTP=$(curl -sS --max-time 300 -o "$STATE_DIR/last_response.json" \
-    -w '%{http_code}' \
+  GROQ_HTTP=$(curl -sS --max-time 300 -D "$STATE_DIR/last_headers" \
+    -o "$STATE_DIR/last_response.json" -w '%{http_code}' \
     -H "Authorization: Bearer $GROQ_KEY" \
     -F "file=@${file};type=${type}" \
     -F "model=${GROQ_MODEL}" \
@@ -727,98 +818,152 @@ transcribe_groq() {
       parse_text "$STATE_DIR/last_response.json" || return 2
       return 0
       ;;
-    429 | 5?? | 000) return 2 ;;
     401 | 403) return 3 ;;
+    429)
+      wait=$(wait_from_429 "${GROQ_429_WAIT:-60}" 3600)
+      mark_provider_wait groq "$wait"
+      set_last_error "Groq rate limit (HTTP 429), next try in ${wait}s"
+      log "provider: Groq 429, waiting ${wait}s"
+      return 5
+      ;;
+    5?? | 000) return 2 ;;
     *) return 4 ;;
   esac
 }
 
-groq_backup_ok() {
-  local dur
-  have_groq_key || return 1
-  dur=$(probe_seconds "$1") || return 1
-  ! gt "$dur" "${GROQ_MAX_SECONDS:-600}"
-}
+# Deepgram: the audio goes as the request body, and mip_opt_out=true tells
+# Deepgram not to keep or train on it.
+transcribe_deepgram() {
+  local file=$1 type rc size wait
+  have_deepgram_key || return 3
+  type=$(mime_type "$file")
+  size=$(file_size "$file")
 
-transcribe_groq_backup() {
-  log "queue: using the Groq backup for $(basename "$1")"
-  transcribe_groq "$1"
-}
-
-transcribe_ovh() {
-  local file=$1 rc wait down
-  transcribe_ovh_model "$file" "$OVH_MODEL"
+  rm -f "$STATE_DIR/last_headers" "$STATE_DIR/last_response.json"
+  say "Upload: $file ($size bytes, $type) to Deepgram model $DEEPGRAM_MODEL (mip_opt_out=true)"
+  DEEPGRAM_HTTP=$(curl -sS --max-time 300 -D "$STATE_DIR/last_headers" \
+    -o "$STATE_DIR/last_response.json" -w '%{http_code}' \
+    -X POST \
+    -H "Authorization: Token $DEEPGRAM_KEY" \
+    -H "Content-Type: ${type}" \
+    --data-binary "@${file}" \
+    "${DEEPGRAM_URL}?model=${DEEPGRAM_MODEL}&smart_format=true&mip_opt_out=true" 2>>"$LOG_FILE")
   rc=$?
+  API_HTTP=$DEEPGRAM_HTTP
+  add_count "$(date +%F)" requests 1
 
-  if [ "$rc" -eq 5 ]; then
-    log "queue: OVH rejected model ${OVH_MODEL} (HTTP ${OVH_HTTP}), trying ${OVH_MODEL_FALLBACK}"
-    transcribe_ovh_model "$file" "$OVH_MODEL_FALLBACK"
-    rc=$?
-    if [ "$rc" -eq 5 ]; then
-      set_last_error "OVH rejected both model names (HTTP ${OVH_HTTP})"
-      log "queue: OVH rejected both model names, chunk kept in queue"
-      return 4
-    fi
+  if [ "$rc" -ne 0 ]; then
+    DEEPGRAM_HTTP=0
+    API_HTTP=0
+    say "Deepgram: no HTTP reply (curl exit $rc)"
+    return 2
   fi
 
-  case "$rc" in
-    0)
-      clear_ovh_down
+  show_reply
+
+  case "$DEEPGRAM_HTTP" in
+    200)
+      parse_deepgram_text "$STATE_DIR/last_response.json" || return 2
       return 0
       ;;
-    4) return 4 ;;
-    6)
-      mark_ovh_down
-      set_last_error "OVH blocked the request (HTTP ${OVH_HTTP}), audio kept in queue"
-      return 2
+    401 | 403) return 3 ;;
+    429)
+      wait=$(wait_from_429 "${DEEPGRAM_429_WAIT:-60}" 3600)
+      mark_provider_wait deepgram "$wait"
+      set_last_error "Deepgram rate limit (HTTP 429), next try in ${wait}s"
+      log "provider: Deepgram 429, waiting ${wait}s"
+      return 5
       ;;
-    7)
-      wait=$(retry_after_seconds)
-      case "$wait" in '' | *[!0-9]*) wait=0 ;; esac
-      [ "$wait" -gt 0 ] || wait=${OVH_429_WAIT:-60}
-      if [ "$wait" -gt "${OVH_MAX_WAIT_SECONDS:-3600}" ]; then
-        log "queue: OVH sent Retry-After ${wait}s, capping the wait at ${OVH_MAX_WAIT_SECONDS:-3600}s"
-        wait=${OVH_MAX_WAIT_SECONDS:-3600}
-      fi
-      mark_ovh_request "$wait"
-      set_last_error "OVH rate limit (HTTP 429), next try in ${wait}s"
-      log "queue: OVH 429, waiting ${wait}s before the next request"
-      if groq_backup_ok "$file"; then
-        transcribe_groq_backup "$file"
-        return $?
-      fi
-      return 2
-      ;;
-    *)
-      mark_ovh_down
-      down=$(ovh_down_seconds)
-      if [ "$down" -ge "$(( ${OVH_DOWN_MINUTES:-3} * 60 ))" ] && groq_backup_ok "$file"; then
-        transcribe_groq_backup "$file"
-        return $?
-      fi
-      set_last_error "OVH is not reachable (HTTP ${OVH_HTTP:-none}), audio kept in queue"
-      return 2
-      ;;
+    5?? | 000) return 2 ;;
+    *) return 4 ;;
   esac
 }
 
-# transcribe_file <file>
-# 0 = text ok (may be empty), 2 = retry later, 3 = key problem,
-# 4 = the service refused this file
-transcribe_file() {
-  local file=$1
-  TRANSCRIPT=""
+# OVH is the last try. It is rate limited and may not work at all.
+transcribe_ovh() {
+  local file=$1 rc
+  transcribe_ovh_model "$file" "$OVH_MODEL"
+  rc=$?
 
-  if [ "$PROVIDER" = "groq" ]; then
-    if ! have_groq_key; then
-      set_last_error "no Groq key at $GROQ_KEY_FILE"
-      return 3
-    fi
-    transcribe_groq "$file"
-    return $?
+  # Try the other model name only when OVH says the model was refused.
+  if [ "$rc" -eq 4 ] &&
+    grep -qi 'model' "$STATE_DIR/last_response.json" 2>/dev/null; then
+    say "OVH: model ${OVH_MODEL} was refused, trying ${OVH_MODEL_FALLBACK}"
+    transcribe_ovh_model "$file" "$OVH_MODEL_FALLBACK"
+    rc=$?
   fi
 
-  transcribe_ovh "$file"
+  return "$rc"
+}
+
+# transcribe_file <file>
+# Tries Groq, then Deepgram, then OVH. Each provider sees the chunk at most
+# once. A provider that answers 401 or 403 sits out the rest of the day.
+# 0 = text ok (may be empty), 2 = retry later, 4 = every provider refused it
+transcribe_file() {
+  local file=$1 p rc attempted=0 refused=0 waiting=0
+  TRANSCRIPT=""
+
+  for p in $(provider_chain); do
+    if ! provider_key_ok "$p"; then
+      waiting=1
+      continue
+    fi
+    if provider_bad_today "$p"; then
+      waiting=1
+      continue
+    fi
+    if [ "$(provider_wait_left "$p")" -gt 0 ]; then
+      waiting=1
+      continue
+    fi
+
+    LAST_PROVIDER=$p
+    attempted=$((attempted + 1))
+    attempt_provider "$p" "$file"
+    rc=$?
+    add_count "$(date +%F)" "req_$p" 1
+
+    case "$rc" in
+      0)
+        printf '%s\n%s\n' "$p" "$(date '+%F %T')" > "$STATE_DIR/provider_last"
+        return 0
+        ;;
+      3)
+        mark_provider_bad "$p"
+        waiting=1
+        ;;
+      5)
+        waiting=1
+        ;;
+      4)
+        refused=1
+        ;;
+      *)
+        return 2
+        ;;
+    esac
+  done
+
+  if [ "$attempted" -eq 0 ]; then
+    set_last_error "no usable transcription provider now, audio kept in queue"
+    return 2
+  fi
+  if [ "$refused" -eq 1 ] && [ "$waiting" -eq 0 ]; then
+    return 4
+  fi
+  set_last_error "all providers are busy, audio kept in queue"
+  return 2
+}
+
+attempt_provider() {
+  local p=$1 file=$2
+  case "$p" in
+    groq) transcribe_groq "$file" ;;
+    deepgram) transcribe_deepgram "$file" ;;
+    ovh) transcribe_ovh "$file" ;;
+    *) return 4 ;;
+  esac
 }
 
 # ---------------------------------------------------------------- telegram
@@ -1161,13 +1306,8 @@ process_queue() {
       return 0
     fi
 
-    # One OVH request every 31 s. Leave the rest for the next loop.
-    if [ "$PROVIDER" = "ovh" ] && ! wait_for_ovh_slot; then
-      [ "$upload" != "$audio" ] && rm -f "$upload"
-      rm -f "$TMP_DIR/upload.mp3"
-      return 0
-    fi
-
+    # transcribe_file checks the order, the keys, the wait times and the
+    # OVH pacing itself.
     transcribe_file "$upload"
     rc=$?
 
@@ -1211,8 +1351,8 @@ process_queue() {
         return 0
         ;;
       3)
-        set_last_error "Groq rejected the key (HTTP ${GROQ_HTTP}): check $GROQ_KEY_FILE"
-        say "queue: key problem HTTP ${GROQ_HTTP}, stopped sending"
+        set_last_error "a provider refused the key (HTTP ${API_HTTP}): check the keys with ./keys.sh"
+        say "queue: key problem HTTP ${API_HTTP}, that provider is skipped today"
         return 0
         ;;
       *)
@@ -1243,16 +1383,13 @@ run_test() {
 
   check_deps
   case "$PROVIDER" in
-    ovh | groq) : ;;
-    *) die "PROVIDER must be ovh or groq in config.sh" ;;
+    auto | groq | deepgram | ovh) : ;;
+    *) die "PROVIDER must be auto, groq, deepgram or ovh in config.sh" ;;
   esac
   case "$MODE" in
     instant | daily) : ;;
     *) die "MODE must be instant or daily in config.sh" ;;
   esac
-  if [ "$PROVIDER" = "groq" ]; then
-    load_groq_key
-  fi
   mkdir -p "$DATA_DIR" "$TMP_DIR" "$STATE_DIR" "$QUEUE_DIR" "$FAILED_DIR" "$TG_QUEUE_DIR"
 
   max_seconds=$(provider_max_seconds)
@@ -1319,13 +1456,8 @@ run_test() {
 
   echo
   echo "[6/8] Upload check"
-  if [ "$PROVIDER" = "ovh" ]; then
-    echo "  provider: OVH (free, no key)"
-    echo "  model: $OVH_MODEL (fallback $OVH_MODEL_FALLBACK)"
-  else
-    echo "  provider: Groq"
-    echo "  model: $GROQ_MODEL"
-  fi
+  echo "  provider order: $(provider_chain)"
+  printf '%s\n' "  $(key_summary)"
   if [ "${ALLOW_CELLULAR:-0}" = "1" ]; then
     echo "  network: mobile data is allowed (ALLOW_CELLULAR=1)"
   else
@@ -1371,7 +1503,7 @@ run_test() {
       ;;
     3)
       echo "No text."
-      echo "Reason: Groq rejected the key (HTTP ${GROQ_HTTP}). Check $GROQ_KEY_FILE with ./keys.sh"
+      echo "Reason: a provider refused its key (HTTP ${API_HTTP}). Check the keys with ./keys.sh"
       ;;
     *)
       echo "No text."
@@ -1439,10 +1571,10 @@ listen log - record, transcribe and send what your phone hears.
   ./listen.sh --status     show the status
   ./listen.sh --help       show this help
 
-Settings: config.sh (PROVIDER=ovh is free and needs no key)
+Settings: config.sh (PROVIDER=auto tries groq, then deepgram, then ovh)
           MODE=instant sends each line at once; MODE=daily sends at 23:00
           ALLOW_CELLULAR=0 uploads on Wi-Fi only
-Keys:     ~/.tg_token, and ~/.groq_key only for the optional Groq backup
+Keys:     ~/.tg_token, ~/.groq_key, ~/.deepgram_key (run ./keys.sh)
 EOF
 }
 
@@ -1451,19 +1583,18 @@ main() {
 
   check_deps
   case "$PROVIDER" in
-    ovh | groq) : ;;
-    *) die "PROVIDER must be ovh or groq in config.sh" ;;
+    auto | groq | deepgram | ovh) : ;;
+    *) die "PROVIDER must be auto, groq, deepgram or ovh in config.sh" ;;
   esac
   case "$MODE" in
     instant | daily) : ;;
     *) die "MODE must be instant or daily in config.sh" ;;
   esac
-  if [ "$PROVIDER" = "groq" ]; then
-    load_groq_key
-  fi
   load_tg_token
   mkdir -p "$DATA_DIR" "$QUEUE_DIR" "$TMP_DIR" "$FAILED_DIR" "$STATE_DIR" "$TG_QUEUE_DIR"
   rm -f "$TMP_DIR"/upload-*
+  log "$(key_summary)"
+  any_provider_key || say "No transcription key yet: run ./keys.sh. Audio waits in the queue."
   init_tg_seq
 
   old=""

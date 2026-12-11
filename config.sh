@@ -4,9 +4,12 @@
 # Edit this file, then restart listen log (./listen.sh --stop && ./listen.sh).
 
 # Where the speech goes to be turned into text.
-#   ovh  = OVH AI Endpoints. Free, no account, no key, no card.
-#   groq = Groq. Needs ~/.groq_key and has a small free daily quota.
-PROVIDER="ovh"
+#   auto     = try Groq, then Deepgram, then OVH (default)
+#   groq     = Groq only. Needs ~/.groq_key.
+#   deepgram = Deepgram only. Needs ~/.deepgram_key.
+#   ovh      = OVH only. Free, no key, but often rate limited.
+# All three are free and none of them trains on your audio.
+PROVIDER="auto"
 
 # When to send the text to Telegram.
 #   instant = send each chunk's text as soon as it is ready (default)
@@ -46,7 +49,8 @@ DIGEST_TIME="23:00"
 # Telegram chat to send the text to.
 TG_CHAT_ID="8328131204"
 
-# OVH AI Endpoints. Anonymous use needs no key.
+# OVH AI Endpoints. Anonymous use needs no key. It is the last try only:
+# the free anonymous quota is often used up, and OVH then answers 429.
 OVH_URL="https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/audio/transcriptions"
 OVH_MODEL="whisper-large-v3"
 OVH_MODEL_FALLBACK="whisper-large-v3-turbo"
@@ -60,15 +64,21 @@ OVH_429_WAIT=60
 # Longest wait we accept from a Retry-After header. A very large value
 # would otherwise stop transcription for days.
 OVH_MAX_WAIT_SECONDS=3600
-# After OVH has failed for this many minutes, send chunks that fit to the
-# Groq backup, when ~/.groq_key exists.
-OVH_DOWN_MINUTES=3
-
-# Groq: optional main provider, and optional backup for OVH.
+# Groq: first try when ~/.groq_key exists.
 GROQ_URL="https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_MODEL="whisper-large-v3-turbo"
 # Groq accepts at most 10 minutes of audio per request.
 GROQ_MAX_SECONDS=600
+# Wait after HTTP 429 when the reply has no Retry-After header.
+GROQ_429_WAIT=60
+
+# Deepgram: second try when ~/.deepgram_key exists. The free signup credit
+# is large. listen log adds mip_opt_out=true, so Deepgram does not keep or
+# train on the audio.
+DEEPGRAM_URL="https://api.deepgram.com/v1/listen"
+DEEPGRAM_MODEL="nova-3"
+DEEPGRAM_MAX_SECONDS=600
+DEEPGRAM_429_WAIT=60
 
 # Daily limits. 0 = no limit. OVH has no daily cap, so both are 0.
 MAX_REQUESTS_PER_DAY=0
@@ -86,8 +96,9 @@ MAX_UPLOAD_BYTES=10000000
 # Telegram API.
 TG_API="https://api.telegram.org"
 
-# Key files. They stay on the phone.
+# Key files. They stay on the phone, with permission 600.
 GROQ_KEY_FILE="$HOME/.groq_key"
+DEEPGRAM_KEY_FILE="$HOME/.deepgram_key"
 TG_TOKEN_FILE="$HOME/.tg_token"
 
 # Where listen log keeps its data.

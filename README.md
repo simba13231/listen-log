@@ -2,15 +2,16 @@
 
 An always-on voice recorder for Android, built from plain bash scripts for Termux.
 It records what the phone hears in 60-second chunks, skips the silent chunks,
-turns the speech into text with the **free OVH Whisper API**, and sends each
-line to your Telegram bot as soon as it is ready. A short summary follows at
-23:00.
+turns the speech into text with a **free speech service (Groq, then Deepgram,
+then OVH)**, and sends each line to your Telegram bot as soon as it is ready.
+A short summary follows at 23:00.
 
-No PC. No root. No paid service. **No account and no key for transcription.**
+No PC. No root. No paid service. **None of these services trains on your
+audio.**
 
-Audio leaves the phone only to OVH, and only over Wi-Fi by default. Text
-leaves the phone only to Telegram. Everything else stays in `~/listen` on the
-phone.
+Audio leaves the phone only to the service that transcribes it, and only over
+Wi-Fi by default. Text leaves the phone only to Telegram. Everything else
+stays in `~/listen` on the phone.
 
 ---
 
@@ -83,11 +84,15 @@ another chat, change `TG_CHAT_ID` in `config.sh`.
 ```
 
 Paste the Telegram token at the first question, press Enter.
-The second question asks for a Groq key. **Press Enter to skip it.** OVH needs
-no key, so you do not need a Groq account.
 
-The script writes `~/.tg_token` with permission `600`, so only Termux can read
-it. The token is never in the code and never in the git repo.
+The next two questions ask for a Groq key and a Deepgram key. Both are
+optional. **Press Enter to skip them** and OVH is still tried last. With a
+key, each service has its own free limit, so transcription is much more
+reliable.
+
+The script writes `~/.tg_token`, `~/.groq_key` and `~/.deepgram_key` with
+permission `600`, so only Termux can read them. No key is ever in the code or
+in the git repo.
 
 ## 7. Test it
 
@@ -104,7 +109,7 @@ The test prints every step, so a failure is easy to see:
 3. The file size after recording.
 4. The audio length, format, sample rate and channels.
 5. The mean loudness, the peak loudness, and the silence part.
-6. The Wi-Fi check and the model name.
+6. The Wi-Fi check, the provider order and the keys it found.
 7. The exact HTTP status and the first 300 characters of the reply.
 8. The text, or the reason it is empty.
 
@@ -161,7 +166,11 @@ listen log status
   state:           running (pid 12345)
   running for:     2h 05m
   microphone:      recording now
-  provider:        ovh (whisper-large-v3, free, no key)
+  provider:        auto: groq, then deepgram, then ovh
+  keys:            groq yes, deepgram yes, ovh always
+  key skipped:     none (bad key today)
+  in use:          groq (last good at 22:58)
+  sent today:      groq 41, deepgram 2, ovh 0
   mode:            instant (each line sent now)
   chunk length:    60s
   wifi:            on Wi-Fi
@@ -191,7 +200,9 @@ listen log status
    the default, it uploads only when the phone is on Wi-Fi. On mobile data the
    chunk stays in the queue and the log says it is waiting for Wi-Fi. Recording
    continues; recording itself uses no mobile data.
-5. Asks OVH to transcribe the chunk with `whisper-large-v3`.
+5. Asks the first ready service to transcribe the chunk: Groq, then Deepgram,
+   then OVH. A service that refuses its key sits out the rest of the day. A
+   rate limit (HTTP 429) makes it wait, and the next service is used instead.
 6. Adds one line to `~/listen/2026-12-11.txt`: the time the chunk started, then
    the text. An empty transcript adds no line.
 7. With `MODE=instant`, sends that one line to Telegram at once, in order,
@@ -206,33 +217,41 @@ listen log status
 Every step is inside a loop with a trap and a queue. One failed chunk or one
 network error never stops the loop.
 
-### OVH is free and needs no key
+### Which service it uses
 
-OVH AI Endpoints serves Whisper for free without an account. You do not need a
-key, a card or a sign-up. The script sends no `Authorization` header.
+listen log tries three services in this order. All three are free, and none of
+them trains on your audio.
 
-The anonymous limits are:
+1. **Groq** — costs nothing. It uses `whisper-large-v3-turbo`. The free limit
+   is a small daily amount of audio; when it runs out Groq answers HTTP 429.
+   Groq does not keep inference data by default. Key:
+   <https://console.groq.com/keys>
+2. **Deepgram** — costs nothing. It uses `nova-3` with `smart_format=true`.
+   The free signup credit is about 700 hours. listen log always sends
+   `mip_opt_out=true`, so Deepgram does not keep or train on the audio. Key:
+   <https://console.deepgram.com/>
+3. **OVH** — costs nothing and needs no key. It is rate limited, and the free
+   anonymous quota is often already used up, so it answers HTTP 429 and may
+   not work at all. It is the last try only.
 
-- **60 seconds of audio per request.** So one chunk is 60 seconds. Audio from
-  an older version, or a longer chunk, is cut into 60-second pieces before
-  upload. A chunk that is only a little too long is trimmed instead.
-- **10 MB per request.** A 60-second chunk is about 480 KB, far under this.
-- **2 requests a minute, per IP and per model.** listen log sends at most one
-  request every 31 seconds, so a burst cannot trip this limit.
+What happens on an error:
 
-Two requests a minute is 2 minutes of audio a minute. That is about the same
-speed as talking. When more speech is waiting, it sits in the queue and goes
-out in order, one chunk every 31 seconds at most. A normal 60-second chunk is
-transcribed within a minute or two of being recorded.
+- **401 or 403 (bad key):** that service is skipped for the rest of the day,
+  and the chunk goes to the next service.
+- **429 (rate limit):** that service waits, and the chunk goes to the next
+  service now. Later chunks try the first service again after the wait.
+- **A network error or a 5xx reply:** the chunk stays in the queue and is
+  tried again. No text is lost.
+- **400, 404 or 422:** the service refused this file. The next service gets
+  one try. If every service refuses it, the audio is deleted and a reason
+  file is written to `~/listen/failed/`.
 
-If OVH answers `429 Too Many Requests`, the script reads the `Retry-After`
-header, or waits 60 seconds, then carries on. The audio stays in the queue.
-A very long `Retry-After` is capped at 1 hour, so a mistake in the header
-cannot stop transcription for days.
+A chunk is never sent to two services at the same time. Within one try, each
+service gets the chunk at most once.
 
-If OVH rejects the model name `whisper-large-v3`, the script tries
-`whisper-large-v3-turbo` once, then stops with a clear error in the log. The
-chunk stays in the queue.
+OVH still has a hard limit of 60 seconds of audio and 2 requests a minute.
+Because OVH is last, its 429 never blocks the queue: Groq or Deepgram takes
+the chunk instead.
 
 ### Sending the text to Telegram
 
@@ -274,8 +293,8 @@ Audio is deleted as soon as the text is saved. The text is in the day file and,
 in instant mode, in the Telegram queue, so the audio is not needed again. Set
 `KEEP_AUDIO=1` to keep it in `~/listen/audio/<day>/` instead.
 
-A chunk that OVH rejects for good is also deleted, after the reason is written
-to `~/listen/failed/<name>.reason`. No audio is kept for a rejected chunk when
+A chunk that every service rejects for good is also deleted, after the reason
+is written to `~/listen/failed/<name>.reason`. No audio is kept for a rejected chunk when
 `KEEP_AUDIO=0`.
 
 Audio that has not been transcribed is never deleted by the cleanup. Only the
@@ -296,26 +315,13 @@ whichever comes first, the oldest audio is deleted and the deletion is logged.
 48 hours is reached first (about 1.4 GB at 64 kbit/s). This only happens when
 the phone is offline for a long time, not in normal use.
 
-### Optional Groq backup
-
-OVH needs no key, but you can add a second service for bad days:
-
-1. Make a free key at <https://console.groq.com/keys>.
-2. Run `./keys.sh` and paste it at the Groq question.
-
-Then, if OVH is rate limited (HTTP 429), or OVH fails for more than 3 minutes,
-a chunk that fits Groq's 10-minute limit is sent to Groq instead. Without a
-key, the chunk simply stays in the queue for OVH. Either way, no chunk is lost.
-
-Groq is only a backup. The daily free limit on Groq is small, so do not set
-`PROVIDER="groq"` unless you know you have the quota.
-
 ### Daily limits
 
 `MAX_REQUESTS_PER_DAY` and `MAX_AUDIO_SECONDS_PER_DAY` are **0** by default,
-which means **no daily limit**. OVH has no daily cap, so recording never pauses
-for a quota. Set either value to a number if you want a cap. When a cap is
-reached, recording pauses until midnight.
+which means **no daily limit**. No service gives a daily cap here, so
+recording never pauses for a quota. A 429 only makes that one service wait;
+the next service is used instead. Set either value to a number if you want a
+cap. When a cap is reached, recording pauses until midnight.
 
 ### Files
 
@@ -324,7 +330,7 @@ reached, recording pauses until midnight.
   2026-12-11.txt     the day text, one line per chunk
   listen.log         log, rotated to listen.log.1 at 1 MB
   listen.log.1       the previous log
-  queue/             chunks waiting for OVH
+  queue/             chunks waiting for transcription
   tgqueue/           text waiting for Telegram (numbered, in order)
   failed/            .reason files for chunks refused for good
   tmp/               the chunk being recorded
@@ -341,7 +347,7 @@ Edit `config.sh`, then restart: `./listen.sh --stop && ./listen.sh`.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `PROVIDER` | `ovh` | `ovh` (free, no key) or `groq` (needs a key). |
+| `PROVIDER` | `auto` | `auto` tries Groq, Deepgram, then OVH. `groq`, `deepgram` or `ovh` uses that one only. |
 | `CHUNK_SECONDS` | `60` | Length of one chunk in seconds. OVH allows 60. |
 | `SILENCE_THRESHOLD_DB` | `-40` | Quieter than this counts as silence. |
 | `SILENCE_MIN_SECONDS` | `2` | Shortest silence that counts. |
@@ -356,7 +362,9 @@ Edit `config.sh`, then restart: `./listen.sh --stop && ./listen.sh`.
 | `OVH_MIN_INTERVAL_SECONDS` | `31` | At most one OVH request in this time. |
 | `OVH_429_WAIT` | `60` | Wait after 429 when there is no Retry-After. |
 | `OVH_MAX_WAIT_SECONDS` | `3600` | Longest wait taken from Retry-After. |
-| `OVH_DOWN_MINUTES` | `3` | OVH failure time before the Groq backup. |
+| `GROQ_MODEL` | `whisper-large-v3-turbo` | Groq model name. |
+| `DEEPGRAM_MODEL` | `nova-3` | Deepgram model name. |
+| `DEEPGRAM_MAX_SECONDS` | `600` | Longest audio per Deepgram request. |
 | `MAX_REQUESTS_PER_DAY` | `0` | `0` = no daily request cap. |
 | `MAX_AUDIO_SECONDS_PER_DAY` | `0` | `0` = no daily audio cap. |
 | `QUEUE_MAX_BYTES` | `2000000000` | Queue size guard, about 2 GB. |
@@ -374,7 +382,8 @@ phone's battery screen after a day to see the real number:
 - **Battery:** about **3 to 8% per hour** while it records. The microphone and
   the AAC encoder run the whole time. Your phone, your apps and your signal
   change this. Charge it during the day, or stop it at night.
-- **Data:** about **480 KB per minute** of speech sent to OVH. One hour of
+- **Data:** about **480 KB per minute** of speech sent to the transcription
+  service. One hour of
   speech is about 29 MB. Ten hours is about 288 MB. Silence skipping cuts this
   a lot. Telegram text is a few KB per day.
 - **Storage:** audio is deleted right after a good transcription, so usually
@@ -389,20 +398,22 @@ recorder.
 ## Problems
 
 **`OVH rate limit (HTTP 429)`**
-Normal when the queue is busy. The audio is safe in the queue and goes out
-again after the wait. Check `./listen.sh --status` for the next upload time.
-Do not start two copies of the script on the same phone.
+Normal. OVH is the last try, and its free quota is often used up. With a Groq
+or Deepgram key the chunk still goes out, to that service. Without a key the
+audio waits safely in the queue. Check `./listen.sh --status` for the next
+upload time. Do not start two copies of the script on the same phone.
 
-**`OVH rejected both model names`**
+**`OVH: model ... was refused`**
 OVH changed its model list. Look at
 <https://www.ovhcloud.com/en/public-cloud/ai-endpoints/catalog/> and set
-`OVH_MODEL` in `config.sh` to the current Whisper model name. The audio waits
-in the queue until you do.
+`OVH_MODEL` in `config.sh` to the current Whisper model name. The other two
+services get the chunk first anyway.
 
-**`Groq rejected the key (HTTP 401)`**
-Only used with the optional backup. Make a new key at
-<https://console.groq.com/keys> and run `./keys.sh` again, or leave the key
-out.
+**A service refused the key (HTTP 401 or 403)**
+That service sits out the rest of the day, and the next one is used. Make a
+new key at <https://console.groq.com/keys> or
+<https://console.deepgram.com/>, then run `./keys.sh` again. The status line
+`key skipped:` names the service.
 
 **The test prints no text**
 
@@ -496,11 +507,14 @@ rm -rf ~/listen
 
 ## Privacy
 
-- Audio goes to OVH's AI Endpoints API, and only over Wi-Fi by default. Read
-  their terms if that matters to you.
+- Audio goes to the service that transcribes it, and only over Wi-Fi by
+  default: Groq, then Deepgram, then OVH. Read their terms if that matters to
+  you.
+- None of the three trains on your audio: Groq does not keep inference data
+  by default, listen log sends `mip_opt_out=true` to Deepgram, and OVH is used
+  without an account and only as the last try.
 - Audio is deleted after transcription. No copy stays on the phone unless you
   set `KEEP_AUDIO=1`.
-- If you save a Groq key, audio can also go to Groq when OVH fails.
 - Text goes to your own Telegram bot.
 - No other server sees anything.
 - The phone records other people too. Check your local law before you record
