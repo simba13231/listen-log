@@ -1,8 +1,15 @@
 # listen log - settings.
 # Edit this file, then restart listen log (./listen.sh --stop && ./listen.sh).
 
-# Length of one recording chunk, in seconds. 600 = 10 minutes.
-CHUNK_SECONDS=600
+# Where the speech goes to be turned into text.
+#   ovh  = OVH AI Endpoints. Free, no account, no key, no card.
+#   groq = Groq. Needs ~/.groq_key and has a small free daily quota.
+PROVIDER="ovh"
+
+# Length of one recording chunk, in seconds. 60 = 1 minute.
+# OVH accepts at most 60 seconds of audio per anonymous request, so keep
+# this at 60 or less. The script clamps it, and trims or splits longer audio.
+CHUNK_SECONDS=60
 
 # Silence detection.
 # Audio quieter than SILENCE_THRESHOLD_DB counts as silence.
@@ -22,21 +29,45 @@ DIGEST_TIME="23:00"
 # Telegram chat to send the daily text to.
 TG_CHAT_ID="8328131204"
 
-# Groq free tier limits (from 2026-12-14): about 100 requests and
-# 2 hours of audio a day. Recording pauses when the audio budget is used,
-# because more audio could not be transcribed for free.
-MAX_REQUESTS_PER_DAY=100
-MAX_AUDIO_SECONDS_PER_DAY=7200
+# OVH AI Endpoints. Anonymous use needs no key.
+OVH_URL="https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/audio/transcriptions"
+OVH_MODEL="whisper-large-v3"
+OVH_MODEL_FALLBACK="whisper-large-v3-turbo"
+# Hard anonymous limits: 60 s of audio, 10 MB, 2 requests a minute per IP.
+OVH_MAX_SECONDS=60
+# Send at most one request in this many seconds. 31 s stays under the
+# 2-a-minute limit even after a burst.
+OVH_MIN_INTERVAL_SECONDS=31
+# Wait after HTTP 429 when the reply has no Retry-After header.
+OVH_429_WAIT=60
+# Longest wait we accept from a Retry-After header. A very large value
+# would otherwise stop transcription for days.
+OVH_MAX_WAIT_SECONDS=3600
+# After OVH has failed for this many minutes, send chunks that fit to the
+# Groq backup, when ~/.groq_key exists.
+OVH_DOWN_MINUTES=3
 
-# Groq speech-to-text API.
+# Groq: optional main provider, and optional backup for OVH.
 GROQ_URL="https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_MODEL="whisper-large-v3-turbo"
+# Groq accepts at most 10 minutes of audio per request.
+GROQ_MAX_SECONDS=600
+
+# Daily limits. 0 = no limit. OVH has no daily cap, so both are 0.
+MAX_REQUESTS_PER_DAY=0
+MAX_AUDIO_SECONDS_PER_DAY=0
+
+# Queue guard. When the queue is bigger than either limit, the oldest audio
+# is deleted and the deletion is logged. 2 GB is about 4200 minutes of audio
+# at 64 kbit/s; 48 hours is 172800 seconds and is reached first.
+QUEUE_MAX_BYTES=2000000000
+QUEUE_MAX_SECONDS=172800
+
+# Largest upload. OVH anonymous requests accept at most 10 MB.
+MAX_UPLOAD_BYTES=10000000
 
 # Telegram API.
 TG_API="https://api.telegram.org"
-
-# Groq rejects files over 25 MB. Bigger files are compressed first.
-MAX_UPLOAD_BYTES=25000000
 
 # Key files. They stay on the phone.
 GROQ_KEY_FILE="$HOME/.groq_key"
