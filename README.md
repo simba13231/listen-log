@@ -2,13 +2,15 @@
 
 An always-on voice recorder for Android, built from plain bash scripts for Termux.
 It records what the phone hears in 60-second chunks, skips the silent chunks,
-turns the speech into text with the **free OVH Whisper API**, and sends the
-day's text to your Telegram bot at 23:00.
+turns the speech into text with the **free OVH Whisper API**, and sends each
+line to your Telegram bot as soon as it is ready. A short summary follows at
+23:00.
 
 No PC. No root. No paid service. **No account and no key for transcription.**
 
-Audio leaves the phone only to OVH. Text leaves the phone only to Telegram.
-Everything else stays in `~/listen` on the phone.
+Audio leaves the phone only to OVH, and only over Wi-Fi by default. Text
+leaves the phone only to Telegram. Everything else stays in `~/listen` on the
+phone.
 
 ---
 
@@ -93,10 +95,21 @@ it. The token is never in the code and never in the git repo.
 ./listen.sh --test 60
 ```
 
-Speak for 60 seconds. Termux prints the audio length, the silence part, and the
-text that OVH heard. It takes about a minute.
+Speak for 60 seconds. It takes about a minute.
 
-The test deletes its audio and does not add the text to your day file.
+The test prints every step, so a failure is easy to see:
+
+1. The commands it found, and the recorder state.
+2. The recording file path, and whether the recorder started.
+3. The file size after recording.
+4. The audio length, format, sample rate and channels.
+5. The mean loudness, the peak loudness, and the silence part.
+6. The Wi-Fi check and the model name.
+7. The exact HTTP status and the first 300 characters of the reply.
+8. The text, or the reason it is empty.
+
+The test deletes its audio and does not add the text to your day file. It does
+not send anything to Telegram.
 
 If the test fails, see [Problems](#problems).
 
@@ -149,14 +162,19 @@ listen log status
   running for:     2h 05m
   microphone:      recording now
   provider:        ovh (whisper-large-v3, free, no key)
+  mode:            instant (each line sent now)
   chunk length:    60s
+  wifi:            on Wi-Fi
+  audio:           deleted after transcription (KEEP_AUDIO=0)
   chunks today:    120 recorded, 12 skipped as silence
   transcribed:     118 chunks
   requests today:  120 (no daily cap)
   audio today:     1h 58m today (no daily cap)
   next upload:     ready (limit: 2 requests a minute)
   queue:           2 chunk(s), 0.9 MB
-  digest:          not sent yet (set for 23:00)
+  telegram:        0 text(s) waiting, last sent 2026-12-11 22:58
+  rejected:        0 chunk(s), audio deleted
+  summary:         not sent yet (set for 23:00)
   last error:      none
   log file:        /data/data/com.termux/files/home/listen/listen.log
 ```
@@ -168,16 +186,22 @@ listen log status
 2. Runs `ffmpeg` silence detection on the chunk. If at least 90% of it is
    quieter than -40 dB, the chunk is deleted and counted as skipped. This
    saves data and queue space.
-3. Moves a chunk with speech into `~/listen/queue/` and asks OVH to transcribe
-   it with `whisper-large-v3`.
-4. Adds one line to `~/listen/2026-12-11.txt`: the time the chunk started, then
+3. Moves a chunk with speech into `~/listen/queue/`.
+4. Before each upload, checks the network. With `ALLOW_CELLULAR=0`, which is
+   the default, it uploads only when the phone is on Wi-Fi. On mobile data the
+   chunk stays in the queue and the log says it is waiting for Wi-Fi. Recording
+   continues; recording itself uses no mobile data.
+5. Asks OVH to transcribe the chunk with `whisper-large-v3`.
+6. Adds one line to `~/listen/2026-12-11.txt`: the time the chunk started, then
    the text. An empty transcript adds no line.
-5. Deletes the audio after a good transcription. Set `KEEP_AUDIO=1` in
-   `config.sh` to keep the audio in `~/listen/audio/<day>/` instead.
-6. At 23:00, sends the day file to Telegram in pieces under 4000 characters, in
-   order. Text recorded after 23:00 goes out as a short extra message after
-   midnight.
-7. Repeats until you stop it.
+7. With `MODE=instant`, sends that one line to Telegram at once, in order,
+   with the time in front. If Telegram fails, the line waits in
+   `~/listen/tgqueue/` and is retried. A line is never sent twice.
+8. Deletes the audio as soon as the text is saved. With
+   `KEEP_AUDIO=1` the audio is moved to `~/listen/audio/<day>/` instead.
+9. At 23:00, sends a short summary: the number of lines and the first and last
+   time. The text itself already went out during the day.
+10. Repeats until you stop it.
 
 Every step is inside a loop with a trap and a queue. One failed chunk or one
 network error never stops the loop.
@@ -210,10 +234,62 @@ If OVH rejects the model name `whisper-large-v3`, the script tries
 `whisper-large-v3-turbo` once, then stops with a clear error in the log. The
 chunk stays in the queue.
 
+### Sending the text to Telegram
+
+`MODE=instant` is the default. Each transcript goes to Telegram at once, in
+order, with the chunk time in front. A 60-second chunk normally arrives a few
+seconds after it ends.
+
+If Telegram is slow or offline, the line goes into `~/listen/tgqueue/` and the
+loop retries it. Each message has a number. A message is removed from the
+queue after Telegram accepts it, and the last accepted number is saved, so a
+retry never sends a line twice. Lines go out in order.
+
+At 23:00 a short summary follows: the number of lines and the first and last
+time. The full text is not sent again. With `MODE=daily` the whole day's text
+goes out at 23:00 instead, as before.
+
+### Wi-Fi only
+
+`ALLOW_CELLULAR=0` is the default. Before every upload, listen log checks the
+network with `termux-wifi-connectioninfo`. If that cannot answer, it checks the
+default route in `/proc/net/route` and accepts only a Wi-Fi interface such as
+`wlan0`.
+
+When neither check shows Wi-Fi, no upload starts. The chunk stays in the
+queue and the log says `Waiting for Wi-Fi`. Recording continues normally. When
+Wi-Fi comes back, the queue drains in order.
+
+If the check cannot tell, it waits instead of using mobile data. To allow
+uploads over mobile data, set `ALLOW_CELLULAR=1`.
+
+On Android 13 and newer, `termux-wifi-connectioninfo` may need the **Location**
+permission for Termux:API. Without it the command returns an error, and the
+route check is used. The route check needs no permission and works on Android
+14 and 15 without root.
+
+### Audio and storage
+
+Audio is deleted as soon as the text is saved. The text is in the day file and,
+in instant mode, in the Telegram queue, so the audio is not needed again. Set
+`KEEP_AUDIO=1` to keep it in `~/listen/audio/<day>/` instead.
+
+A chunk that OVH rejects for good is also deleted, after the reason is written
+to `~/listen/failed/<name>.reason`. No audio is kept for a rejected chunk when
+`KEEP_AUDIO=0`.
+
+Audio that has not been transcribed is never deleted by the cleanup. Only the
+queue size guard can remove the oldest waiting chunk, and only when the queue
+passes 2 GB or 48 hours.
+
+On start, listen log deletes leftover audio older than `AUDIO_MAX_AGE_HOURS`
+(24 by default) in `tmp/`, `failed/` and the kept-audio folder, then prints one
+line with the freed space.
+
 ### The queue and its size guard
 
-Audio never goes away because a request failed. Only a good transcription
-deletes a chunk from the queue.
+Audio never goes away because a request failed. A good transcription, or a
+chunk the service rejects for good, removes it from the queue.
 
 The queue has a guard: when it grows past **2 GB** or **48 hours of audio**,
 whichever comes first, the oldest audio is deleted and the deletion is logged.
@@ -249,7 +325,8 @@ reached, recording pauses until midnight.
   listen.log         log, rotated to listen.log.1 at 1 MB
   listen.log.1       the previous log
   queue/             chunks waiting for OVH
-  failed/            chunks OVH refused, with their .meta file
+  tgqueue/           text waiting for Telegram (numbered, in order)
+  failed/            .reason files for chunks refused for good
   tmp/               the chunk being recorded
   state/             counters, pid file, digest state
   audio/             only when KEEP_AUDIO=1
@@ -269,9 +346,12 @@ Edit `config.sh`, then restart: `./listen.sh --stop && ./listen.sh`.
 | `SILENCE_THRESHOLD_DB` | `-40` | Quieter than this counts as silence. |
 | `SILENCE_MIN_SECONDS` | `2` | Shortest silence that counts. |
 | `SILENCE_RATIO` | `0.90` | Skip the chunk if this part is silence. |
+| `MODE` | `instant` | `instant` sends each line now; `daily` sends at 23:00. |
 | `KEEP_AUDIO` | `0` | `1` keeps audio after transcription. |
-| `DIGEST_TIME` | `23:00` | Daily Telegram time, phone local time. |
-| `TG_CHAT_ID` | `8328131204` | Where the daily text goes. |
+| `ALLOW_CELLULAR` | `0` | `1` allows uploads over mobile data. |
+| `AUDIO_MAX_AGE_HOURS` | `24` | Old leftover audio is deleted at start. |
+| `DIGEST_TIME` | `23:00` | Daily summary time, phone local time. |
+| `TG_CHAT_ID` | `8328131204` | Where the text goes. |
 | `OVH_MAX_SECONDS` | `60` | Hard anonymous audio limit per request. |
 | `OVH_MIN_INTERVAL_SECONDS` | `31` | At most one OVH request in this time. |
 | `OVH_429_WAIT` | `60` | Wait after 429 when there is no Retry-After. |
@@ -308,14 +388,6 @@ recorder.
 
 ## Problems
 
-**`Missing: termux-microphone-record`**
-You did not install the Termux:API app, or you did not open it once. Install it
-from F-Droid, then run `pkg install termux-api` again.
-
-**Recording start error / no audio**
-Android blocked the microphone. Go to **Settings → Apps → Termux:API →
-Permissions → Microphone → Allow**.
-
 **`OVH rate limit (HTTP 429)`**
 Normal when the queue is busy. The audio is safe in the queue and goes out
 again after the wait. Check `./listen.sh --status` for the next upload time.
@@ -332,9 +404,47 @@ Only used with the optional backup. Make a new key at
 <https://console.groq.com/keys> and run `./keys.sh` again, or leave the key
 out.
 
-**The test prints "no speech"**
-Speak louder or closer to the phone. The phone's microphone is at the bottom
-edge.
+**The test prints no text**
+
+The test now prints every step. Look at the last step number:
+
+- It stops at step 1: a command is missing. Install it with
+  `pkg install termux-api ffmpeg jq curl`.
+- It stops at step 3, or says the recorder wrote no file: the microphone is
+  blocked or another app holds it. See the next two entries.
+- It stops at step 4: ffmpeg cannot read the file. Run `pkg install ffmpeg`.
+  If it still fails, keep `~/listen/listen.log` and send it to me.
+- It stops at step 6 on mobile data: connect to Wi-Fi, or set
+  `ALLOW_CELLULAR=1`.
+- Step 7 shows the HTTP status and the reply. A status other than 200 is the
+  cause.
+- Step 8 says the transcript is empty. Speak louder or closer to the phone.
+  The microphone is at the bottom edge.
+
+Run `tail -n 50 ~/listen/listen.log` for the same steps with time stamps.
+
+**`Missing: termux-microphone-record`**
+You did not install the Termux:API app, or you did not open it once. Install it
+from F-Droid, then run `pkg install termux-api` again.
+
+**The recorder says "unknown option" or prints its usage**
+Your Termux:API app is old. Update it from F-Droid. The script then tries the
+simple record form without format flags.
+
+**Recording start error / no audio**
+Android blocked the microphone. Go to **Settings → Apps → Termux:API →
+Permissions → Microphone → Allow**. Close calls and voice notes that hold the
+microphone, then run the test again.
+
+**`NOT on Wi-Fi - uploads wait` in the status**
+The phone is on mobile data. Recording continues and nothing is lost. Connect
+to Wi-Fi to upload. On Android 13 and newer, allow **Location** for Termux:API
+if you want the direct Wi-Fi check; the route check works without it.
+
+**Telegram sends nothing**
+Check `./listen.sh --status`: the `telegram:` line shows how many lines wait.
+The `last error:` line shows the HTTP status. Re-run `./keys.sh` if the token
+is wrong, and send `/start` to your bot once.
 
 **It stops when the screen goes off**
 Turn off battery optimization for Termux:
@@ -386,8 +496,10 @@ rm -rf ~/listen
 
 ## Privacy
 
-- Audio goes to OVH's AI Endpoints API. Read their terms if that matters to
-  you.
+- Audio goes to OVH's AI Endpoints API, and only over Wi-Fi by default. Read
+  their terms if that matters to you.
+- Audio is deleted after transcription. No copy stays on the phone unless you
+  set `KEEP_AUDIO=1`.
 - If you save a Groq key, audio can also go to Groq when OVH fails.
 - Text goes to your own Telegram bot.
 - No other server sees anything.
