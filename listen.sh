@@ -1,10 +1,10 @@
 #!/data/data/com.termux/files/usr/bin/bash
 #
 # listen log - records what the phone hears, turns the speech into text
-# with the free OVH Whisper API, and sends the day's text to Telegram at night.
+# with the free OVH Whisper API, and sends the text to Telegram.
 #
 #   ./listen.sh              start (runs until stopped)
-#   ./listen.sh --test 60    record 60 s, transcribe, print the text
+#   ./listen.sh --test 60    record 60 s, transcribe, print every step
 #   ./listen.sh --stop       stop
 #   ./listen.sh --status     show status
 #
@@ -23,6 +23,7 @@ QUEUE_DIR="$DATA_DIR/queue"
 TMP_DIR="$DATA_DIR/tmp"
 FAILED_DIR="$DATA_DIR/failed"
 STATE_DIR="$DATA_DIR/state"
+TG_QUEUE_DIR="$DATA_DIR/tgqueue"
 LOG_FILE="$DATA_DIR/listen.log"
 LOG_MAX_BYTES=1048576
 PID_FILE="$STATE_DIR/listen.pid"
@@ -35,6 +36,11 @@ GROQ_HTTP=0
 TG_HTTP=0
 
 PROVIDER=${PROVIDER:-ovh}
+MODE=${MODE:-instant}
+KEEP_AUDIO=${KEEP_AUDIO:-0}
+ALLOW_CELLULAR=${ALLOW_CELLULAR:-0}
+AUDIO_MAX_AGE_HOURS=${AUDIO_MAX_AGE_HOURS:-24}
+WIFI_WAIT_LOGGED=""
 
 # ---------------------------------------------------------------- helpers
 
@@ -52,12 +58,37 @@ log() {
   printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG_FILE"
 }
 
+# Print to the terminal and write the same line to the log.
+say() {
+  printf '%s\n' "$*"
+  log "$*"
+}
+
 set_last_error() {
   mkdir -p "$STATE_DIR"
   printf '%s %s\n' "$(date '+%F %T')" "$*" > "$STATE_DIR/last_error"
 }
 
+# Run a command with a time limit when timeout exists. Termux:API commands
+# can wait forever when the app or the permission is missing.
+tmo() {
+  local secs=$1
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+
 count_file() { printf '%s/%s.%s' "$STATE_DIR" "$1" "$2"; }
+
+# Size of a file in bytes, 0 when it does not exist. No error output.
+file_size() {
+  local n
+  n=$(stat -c %s -- "$1" 2>/dev/null)
+  case "$n" in '' | *[!0-9]*) echo 0 ;; *) echo "$n" ;; esac
+}
 
 get_count() {
   local f
@@ -98,6 +129,14 @@ human_time() {
   fi
 }
 
+human_bytes() {
+  awk -v b="${1:-0}" 'BEGIN {
+    if (b >= 1000000000) printf "%.1f GB", b / 1000000000
+    else if (b >= 1000000) printf "%.1f MB", b / 1000000
+    else printf "%.0f KB", b / 1000
+  }'
+}
+
 gt() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a > b) }'; }
 
 provider_name() {
@@ -128,7 +167,7 @@ mime_type() {
 # Length of an audio file in seconds, as a decimal number. Empty on failure.
 probe_seconds() {
   local d
-  d=$(ffprobe -v error -show_entries format=duration \
+  d=$(tmo 30 ffprobe -v error -show_entries format=duration \
     -of default=nw=1:nk=1 "$1" 2>/dev/null | head -n 1)
   case "$d" in
     '' | *[!0-9.]*) return 1 ;;
@@ -148,6 +187,10 @@ check_deps() {
     echo "Missing: termux-microphone-record" >&2
     echo "  -> pkg install termux-api, and install the Termux:API app from F-Droid" >&2
     missing=1
+  fi
+  if ! command -v termux-wifi-connectioninfo >/dev/null 2>&1; then
+    echo "Note: termux-wifi-connectioninfo is missing." >&2
+    echo "  -> run: pkg install termux-api" >&2
   fi
   [ "$missing" -eq 0 ] || exit 1
 }
@@ -170,8 +213,15 @@ load_tg_token() {
   [ -n "$TG_TOKEN" ] || die "The Telegram token file is empty. Run ./keys.sh"
 }
 
-is_recording() {
-  termux-microphone-record -i 2>/dev/null | tr -d ' \n' | grep -q '"isRecording":true'
+# recording, idle or unknown. Never hangs.
+mic_state() {
+  local out
+  out=$(tmo 5 termux-microphone-record -i 2>/dev/null | tr -d ' \n')
+  case "$out" in
+    *'"isRecording":true'*) echo "recording" ;;
+    *'"isRecording":false'*) echo "idle" ;;
+    *) echo "unknown" ;;
+  esac
 }
 
 # Sleep that wakes up soon after --stop, so a stop never waits for a long sleep.
@@ -194,67 +244,151 @@ pid_is_ours() {
 
 # ---------------------------------------------------------------- recording
 
-# record_chunk <file> <seconds>
-record_chunk() {
-  local out=$1 secs=$2 started deadline msg size prev i
-  rm -f "$out"
+# Plain lines that say what to install or turn on for the common failures.
+diagnose_mic() {
+  local msg=${1:-} kind=${2:-start} low
+  low=$(printf '%s' "$msg" | tr 'A-Z' 'a-z')
 
-  msg=$(termux-microphone-record -f "$out" -l "$((secs * 1000))" \
-    -e aac -b 64 -c 1 -r 44100 2>&1 | tr '\n' ' ')
-  case "$msg" in
-    *"Recording started"*) : ;;
-    *)
-      log "mic start failed: $msg"
-      set_last_error "mic start failed: $msg"
-      return 1
+  echo
+  echo "What to do:"
+  case "$kind" in
+    empty)
+      echo "  - The recorder started but wrote no audio. Close other apps that use the microphone (a call, a voice note), then run the test again."
+      ;;
+    format)
+      echo "  - ffmpeg cannot read the recording. Run: pkg install ffmpeg"
+      echo "  - If that does not fix it, the recorder format is not supported. Keep ~/listen/listen.log and send it to me."
       ;;
   esac
+  case "$low" in
+    *termux-api* | *"not installed"* | *"no app"* | *"cannot connect"* | *"unable to bind"* | *"service"*)
+      echo "  - Install or update the Termux:API app from F-Droid: https://f-droid.org/packages/com.termux.api/"
+      echo "  - Then run: pkg install termux-api"
+      ;;
+  esac
+  case "$low" in
+    *"unknown option"* | *usage:* | *"invalid option"* | *unrecognized*)
+      echo "  - Your Termux:API app is old. Update it from F-Droid, then run the test again."
+      ;;
+  esac
+  case "$low" in
+    *permission* | *denied* | *securityexception* | *record_audio* | *"not allowed"*)
+      echo "  - Allow the microphone: Settings > Apps > Termux:API > Permissions > Microphone > Allow"
+      ;;
+  esac
+  echo "  - Run the test again after the fix: ./listen.sh --test 60"
+  echo "  - Full log: $LOG_FILE"
+  log "microphone advice printed for: $kind $low"
+}
+
+# record_chunk <file> <seconds>
+record_chunk() {
+  local out=$1 secs=$2 started rc i now size state msg
+  rm -f "$out"
+  REC_MSG=""
+
+  echo "Recorder: $(command -v termux-microphone-record 2>/dev/null || echo none)"
+  echo "Recording to: $out"
+  echo "Command: termux-microphone-record -f $out -l $((secs * 1000)) -e aac -b 64 -c 1 -r 44100"
+
+  msg=$(tmo 20 termux-microphone-record -f "$out" -l "$((secs * 1000))" \
+    -e aac -b 64 -c 1 -r 44100 2>&1)
+  rc=$?
+  msg=$(printf '%s' "$msg" | tr '\n' ' ')
+  echo "Recorder exit: $rc"
+  echo "Recorder said: ${msg:-(nothing)}"
+
+  if [ "$rc" -ne 0 ] || ! printf '%s' "$msg" | grep -qi "Recording started"; then
+    # Old Termux:API builds do not accept the format flags. Try the default.
+    echo "Starting the recorder again with default settings..."
+    msg=$(tmo 20 termux-microphone-record -f "$out" -l "$((secs * 1000))" 2>&1)
+    rc=$?
+    msg=$(printf '%s' "$msg" | tr '\n' ' ')
+    echo "Recorder exit: $rc"
+    echo "Recorder said: ${msg:-(nothing)}"
+  fi
+
+  REC_MSG=$msg
+  if [ "$rc" -ne 0 ] || ! printf '%s' "$msg" | grep -qi "Recording started"; then
+    log "mic start failed: $msg"
+    set_last_error "mic start failed: $msg"
+    diagnose_mic "$msg" start
+    return 1
+  fi
 
   started=$(date +%s)
-  deadline=$((started + secs + 45))
-  sleep 2
-  while is_recording; do
+  i=0
+  while [ "$i" -lt "$secs" ]; do
     [ -f "$STOP_FLAG" ] && break
-    [ "$(date +%s)" -ge "$deadline" ] && break
-    sleep_cancellable 5
+    sleep 1
+    i=$((i + 1))
+    if [ $((i % 15)) -eq 0 ]; then
+      size=$(file_size "$out")
+      printf '  recording %ss/%ss, file %s bytes\n' "$i" "$secs" "$size"
+    fi
+    if [ "$i" -eq 10 ]; then
+      state=$(mic_state)
+      size=$(file_size "$out")
+      if [ "$state" = "idle" ] && [ "$size" -eq 0 ]; then
+        echo "  the recorder stopped after 10s and wrote no audio"
+        break
+      fi
+    fi
   done
-  termux-microphone-record -q >/dev/null 2>&1
+  tmo 10 termux-microphone-record -q >/dev/null 2>&1
 
   # Wait until the recorder has finished writing the file.
-  prev=0
-  for i in 1 2 3 4 5 6 7 8 9 10; do
+  size=0
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     sleep 1
     [ -f "$out" ] || continue
-    size=$(wc -c < "$out" 2>/dev/null || echo 0)
-    if [ "$size" -gt 0 ] && [ "$size" -eq "$prev" ]; then break; fi
-    prev=$size
+    now=$(file_size "$out")
+    if [ "$now" -gt 0 ] && [ "$now" -eq "$size" ]; then break; fi
+    size=$now
   done
 
-  if [ ! -s "$out" ]; then
+  REC_FILE_SIZE=$(file_size "$out")
+  echo "Recorded file: $out ($REC_FILE_SIZE bytes) in $(($(date +%s) - started))s"
+  if [ "$REC_FILE_SIZE" -eq 0 ]; then
     log "no audio was written to $out"
     set_last_error "no audio was written (microphone busy or blocked)"
+    diagnose_mic "$REC_MSG" empty
     return 1
   fi
   return 0
 }
 
-# analyse_audio <file> -> A_DURATION, A_SILENT, A_RATIO
+# analyse_audio <file> -> A_DURATION, A_SILENT, A_RATIO, A_MEAN_DB, A_MAX_DB,
+# A_CODEC, A_RATE, A_CHANNELS, A_BYTES
 analyse_audio() {
+  local file=$1 info out n
   A_DURATION=0
   A_SILENT=0
   A_RATIO=0
+  A_MEAN_DB="?"
+  A_MAX_DB="?"
+  A_CODEC="?"
+  A_RATE="?"
+  A_CHANNELS="?"
+  A_BYTES=0
 
-  A_DURATION=$(ffprobe -v error -show_entries format=duration \
-    -of default=nw=1:nk=1 "$1" 2>/dev/null | head -n 1)
-  case "$A_DURATION" in
-    '' | *[!0-9.]*) return 1 ;;
-  esac
-  if ! awk -v d="$A_DURATION" 'BEGIN { exit !(d > 0) }'; then return 1; fi
+  A_DURATION=$(probe_seconds "$file") || return 1
+  if ! gt "$A_DURATION" 0; then return 1; fi
 
-  local out
-  out=$(ffmpeg -hide_banner -nostats -i "$1" \
-    -af "silencedetect=noise=${SILENCE_THRESHOLD_DB}dB:d=${SILENCE_MIN_SECONDS}" \
+  info=$(tmo 30 ffprobe -v error -select_streams a:0 \
+    -show_entries stream=codec_name,sample_rate,channels \
+    -of default=nw=1:nk=1 "$file" 2>/dev/null)
+  n=$(printf '%s\n' "$info" | awk 'END { print NR }')
+  [ "${n:-0}" -ge 3 ] || return 1
+  A_CODEC=$(printf '%s\n' "$info" | sed -n '1p')
+  A_RATE=$(printf '%s\n' "$info" | sed -n '2p')
+  A_CHANNELS=$(printf '%s\n' "$info" | sed -n '3p')
+  A_BYTES=$(file_size "$file")
+
+  out=$(tmo 120 ffmpeg -hide_banner -nostats -i "$file" \
+    -af "silencedetect=noise=${SILENCE_THRESHOLD_DB}dB:d=${SILENCE_MIN_SECONDS},volumedetect" \
     -f null - 2>&1)
+
   A_SILENT=$(printf '%s\n' "$out" | awk '
     /silence_duration:/ {
       for (i = 1; i <= NF; i++) if ($i == "silence_duration:") s += $(i + 1)
@@ -262,12 +396,65 @@ analyse_audio() {
     END { printf "%.1f", s + 0 }')
   A_RATIO=$(awk -v s="$A_SILENT" -v d="$A_DURATION" \
     'BEGIN { printf "%.2f", (d > 0) ? s / d : 0 }')
+  A_MEAN_DB=$(printf '%s\n' "$out" | awk '/mean_volume:/ { print $(NF - 1); exit }')
+  A_MAX_DB=$(printf '%s\n' "$out" | awk '/max_volume:/ { print $(NF - 1); exit }')
+  [ -n "$A_MEAN_DB" ] || A_MEAN_DB="?"
+  [ -n "$A_MAX_DB" ] || A_MAX_DB="?"
+  case "$A_MEAN_DB" in
+    '?') return 1 ;;
+  esac
   return 0
 }
 
 # True when the chunk is at least SILENCE_RATIO silent.
 is_mostly_silent() {
   awk -v r="$A_RATIO" -v t="$SILENCE_RATIO" 'BEGIN { exit !(r >= t) }'
+}
+
+# ---------------------------------------------------------------- network
+
+wifi_info() {
+  tmo 10 termux-wifi-connectioninfo 2>/dev/null
+}
+
+# True when uploads may start now. With ALLOW_CELLULAR=0 the phone must be
+# on Wi-Fi. When the check cannot tell, it returns false and waits.
+on_wifi() {
+  local info
+  [ "${ALLOW_CELLULAR:-0}" = "1" ] && return 0
+
+  info=$(wifi_info)
+  if printf '%s' "$info" | tr -d ' \n' | grep -q '"supplicant_state":"COMPLETED"'; then
+    return 0
+  fi
+
+  # Fallback for Android versions that hide the Wi-Fi state: look at the
+  # default route. Only a Wi-Fi interface counts.
+  if [ -r /proc/net/route ] &&
+    awk '$2 == "00000000" && $1 ~ /^(wlan|wifi|swlan|p2p)/ { f = 1 } END { exit !f }' \
+      /proc/net/route; then
+    return 0
+  fi
+
+  return 1
+}
+
+# True when the upload may go now. Logs one line per wait period.
+check_upload_allowed() {
+  if [ "${ALLOW_CELLULAR:-0}" = "1" ]; then
+    return 0
+  fi
+  if on_wifi; then
+    rm -f "$STATE_DIR/wifi_wait_since"
+    WIFI_WAIT_LOGGED=""
+    return 0
+  fi
+  if [ -z "${WIFI_WAIT_LOGGED:-}" ]; then
+    say "Waiting for Wi-Fi: uploads use Wi-Fi only (ALLOW_CELLULAR=0)"
+    WIFI_WAIT_LOGGED=1
+  fi
+  [ -f "$STATE_DIR/wifi_wait_since" ] || date +%s > "$STATE_DIR/wifi_wait_since"
+  return 1
 }
 
 # ---------------------------------------------------------------- queue
@@ -293,7 +480,7 @@ queue_bytes() {
   local total=0 f size
   for f in "$QUEUE_DIR"/*.m4a; do
     [ -e "$f" ] || continue
-    size=$(wc -c < "$f" 2>/dev/null || echo 0)
+    size=$(file_size "$f")
     total=$((total + size))
   done
   echo "$total"
@@ -455,14 +642,26 @@ ovh_down_seconds() {
   echo $((now - since))
 }
 
+show_reply() {
+  local body="$STATE_DIR/last_response.json"
+  say "HTTP status: ${API_HTTP:-none}"
+  if [ -s "$body" ]; then
+    say "Reply (first 300 characters): $(head -c 300 "$body" 2>/dev/null | tr '\n\r\t' '   ')"
+  else
+    say "Reply: (empty)"
+  fi
+}
+
 # one OVH request
 # 0 ok, 2 network or server problem, 4 refused, 5 maybe the model name,
 # 6 blocked, 7 rate limited
 transcribe_ovh_model() {
-  local file=$1 model=$2 type rc
+  local file=$1 model=$2 type rc size
   type=$(mime_type "$file")
+  size=$(file_size "$file")
 
-  rm -f "$STATE_DIR/last_headers"
+  rm -f "$STATE_DIR/last_headers" "$STATE_DIR/last_response.json"
+  say "Upload: $file ($size bytes, $type) to OVH model $model"
   OVH_HTTP=$(curl -sS --max-time 180 -D "$STATE_DIR/last_headers" \
     -o "$STATE_DIR/last_response.json" -w '%{http_code}' \
     -F "file=@${file};type=${type}" \
@@ -476,10 +675,12 @@ transcribe_ovh_model() {
   if [ "$rc" -ne 0 ]; then
     OVH_HTTP=0
     API_HTTP=0
+    say "OVH: no HTTP reply (curl exit $rc)"
     return 2
   fi
 
   mark_ovh_request "${OVH_MIN_INTERVAL_SECONDS:-31}"
+  show_reply
 
   case "$OVH_HTTP" in
     200)
@@ -495,9 +696,12 @@ transcribe_ovh_model() {
 }
 
 transcribe_groq() {
-  local file=$1 type rc
+  local file=$1 type rc size
   type=$(mime_type "$file")
+  size=$(file_size "$file")
 
+  rm -f "$STATE_DIR/last_response.json"
+  say "Upload: $file ($size bytes, $type) to Groq model $GROQ_MODEL"
   GROQ_HTTP=$(curl -sS --max-time 300 -o "$STATE_DIR/last_response.json" \
     -w '%{http_code}' \
     -H "Authorization: Bearer $GROQ_KEY" \
@@ -512,8 +716,11 @@ transcribe_groq() {
   if [ "$rc" -ne 0 ]; then
     GROQ_HTTP=0
     API_HTTP=0
+    say "Groq: no HTTP reply (curl exit $rc)"
     return 2
   fi
+
+  show_reply
 
   case "$GROQ_HTTP" in
     200)
@@ -614,120 +821,7 @@ transcribe_file() {
   transcribe_ovh "$file"
 }
 
-process_queue() {
-  local meta name audio day hhmm secs upload size rc today max_seconds dur text
-  today=$(date +%F)
-  check_queue_limits
-
-  for meta in "$QUEUE_DIR"/*.meta; do
-    [ -e "$meta" ] || return 0
-    name=${meta%.meta}
-    audio="$name.m4a"
-    if [ ! -f "$audio" ]; then
-      log "queue: audio missing for $(basename "$meta"), removing the entry"
-      rm -f "$meta"
-      continue
-    fi
-
-    IFS='|' read -r day hhmm secs < "$meta"
-
-    if [ "${MAX_REQUESTS_PER_DAY:-0}" -gt 0 ] &&
-      [ "$(get_count "$today" requests)" -ge "$MAX_REQUESTS_PER_DAY" ]; then
-      log "queue: daily request budget reached, $(queue_count) chunk(s) wait for tomorrow"
-      return 0
-    fi
-
-    max_seconds=$(provider_max_seconds)
-    dur=$(probe_seconds "$audio")
-    if [ -z "$dur" ]; then
-      log "queue: cannot read $(basename "$audio"), kept for retry"
-      set_last_error "cannot read $(basename "$audio")"
-      return 0
-    fi
-
-    # Chunks from an older version (or a longer setting) are cut into pieces.
-    if gt "$dur" "$((max_seconds + 5))"; then
-      split_chunk "$name" "$day" "$hhmm" "$dur"
-      return 0
-    fi
-
-    upload=$(prepare_upload "$audio" "$max_seconds") || {
-      log "queue: cannot shorten $(basename "$audio") to ${max_seconds}s, kept for retry"
-      set_last_error "cannot shorten $(basename "$audio")"
-      return 0
-    }
-
-    size=$(wc -c < "$upload" 2>/dev/null || echo 0)
-    if [ "$size" -gt "$MAX_UPLOAD_BYTES" ]; then
-      ffmpeg -y -hide_banner -loglevel error -i "$upload" -vn -ac 1 -ar 16000 \
-        -b:a 32k "$TMP_DIR/upload.mp3" 2>>"$LOG_FILE"
-      [ -s "$TMP_DIR/upload.mp3" ] && upload="$TMP_DIR/upload.mp3"
-      if [ "$(wc -c < "$upload" 2>/dev/null || echo 0)" -gt "$MAX_UPLOAD_BYTES" ]; then
-        log "queue: $(basename "$audio") is still too big, moved to $FAILED_DIR"
-        set_last_error "$(basename "$audio") is bigger than $((MAX_UPLOAD_BYTES / 1000000)) MB"
-        mkdir -p "$FAILED_DIR"
-        mv -f "$audio" "$FAILED_DIR/" 2>/dev/null
-        mv -f "$meta" "$FAILED_DIR/" 2>/dev/null
-        rm -f "$TMP_DIR/upload.mp3"
-        continue
-      fi
-    fi
-
-    # One OVH request every 31 s. Leave the rest for the next loop.
-    if [ "$PROVIDER" = "ovh" ] && ! wait_for_ovh_slot; then
-      [ "$upload" != "$audio" ] && rm -f "$upload"
-      rm -f "$TMP_DIR/upload.mp3"
-      return 0
-    fi
-
-    transcribe_file "$upload"
-    rc=$?
-
-    if [ "$upload" != "$audio" ]; then rm -f "$upload"; fi
-    rm -f "$TMP_DIR/upload.mp3"
-
-    case "$rc" in
-      0)
-        text=$(printf '%s' "$TRANSCRIPT" | tr '\n\r\t' '   ' |
-          sed 's/  */ /g; s/^ *//; s/ *$//')
-        if [ -n "$text" ]; then
-          printf '%s %s\n' "$hhmm" "$text" >> "$DATA_DIR/$day.txt"
-          add_count "$day" transcribed 1
-        else
-          log "queue: $(provider_name) heard no speech in $(basename "$audio"), no line added"
-        fi
-        if [ "${KEEP_AUDIO:-0}" = "1" ]; then
-          mkdir -p "$DATA_DIR/audio/$day"
-          mv -f "$audio" "$DATA_DIR/audio/$day/" 2>/dev/null
-        else
-          rm -f "$audio"
-        fi
-        rm -f "$meta"
-        log "queue: transcribed $hhmm $day -> $day.txt"
-        ;;
-      2)
-        set_last_error "$(provider_name) HTTP ${API_HTTP:-none}: audio kept in queue, will retry"
-        log "queue: HTTP ${API_HTTP:-none} for $(basename "$audio"), kept for retry"
-        return 0
-        ;;
-      3)
-        set_last_error "Groq rejected the key (HTTP ${GROQ_HTTP}): check $GROQ_KEY_FILE"
-        log "queue: key problem HTTP ${GROQ_HTTP}, stopped sending"
-        return 0
-        ;;
-      *)
-        set_last_error "$(provider_name) refused $(basename "$audio") (HTTP ${API_HTTP}), moved to $FAILED_DIR"
-        log "queue: HTTP ${API_HTTP} for $(basename "$audio"), moved to $FAILED_DIR"
-        mkdir -p "$FAILED_DIR"
-        mv -f "$audio" "$FAILED_DIR/" 2>/dev/null
-        mv -f "$meta" "$FAILED_DIR/" 2>/dev/null
-        ;;
-    esac
-  done
-  return 0
-}
-
-# ---------------------------------------------------------------- digest
+# ---------------------------------------------------------------- telegram
 
 send_telegram() {
   local text=$1
@@ -736,8 +830,90 @@ send_telegram() {
     --data-urlencode "chat_id=${TG_CHAT_ID}" \
     --data-urlencode "text=${text}" 2>>"$LOG_FILE")
   [ "$TG_HTTP" = "200" ] || return 1
-  jq -e '.ok == true' "$STATE_DIR/tg_response.json" >/dev/null 2>&1
+  jq -e '.ok == true' "$STATE_DIR/tg_response.json" >/dev/null 2>&1 || return 1
+  date '+%F %T' > "$STATE_DIR/tg_last_ok"
+  return 0
 }
+
+# Put one message in the send queue. Long text is split under 3800
+# characters, so Telegram never rejects it as too long.
+tg_enqueue() {
+  local text=$1 seq newseq
+  mkdir -p "$TG_QUEUE_DIR" || return 1
+  seq=$(cat "$STATE_DIR/tg_seq" 2>/dev/null || echo 0)
+  case "$seq" in '' | *[!0-9]*) seq=0 ;; esac
+
+  newseq=$(printf '%s\n' "$text" | awk -v max=3800 -v dir="$TG_QUEUE_DIR" -v seq="$seq" '
+    function out(s,   f) {
+      n++
+      f = sprintf("%s/%010d.txt", dir, seq + n)
+      printf "%s", s > f
+      close(f)
+    }
+    {
+      line = $0
+      while (length(line) > max) {
+        out(substr(line, 1, max))
+        line = substr(line, max + 1)
+      }
+      out(line)
+    }
+    END { print seq + n }')
+  case "$newseq" in '' | *[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$newseq" > "$STATE_DIR/tg_seq" || return 1
+  return 0
+}
+
+# Send every queued message in order. A message that is sent is removed
+# from the queue, so it is never sent twice.
+tg_flush() {
+  local f seq last text
+  [ -d "$TG_QUEUE_DIR" ] || return 0
+  last=$(cat "$STATE_DIR/tg_sent" 2>/dev/null || echo 0)
+  case "$last" in '' | *[!0-9]*) last=0 ;; esac
+
+  for f in "$TG_QUEUE_DIR"/*.txt; do
+    [ -e "$f" ] || return 0
+    seq=$(basename "$f" .txt)
+    case "$seq" in '' | *[!0-9]*) rm -f "$f"; continue ;; esac
+    seq=$((10#$seq))
+    if [ "$seq" -le "$last" ]; then
+      rm -f "$f"
+      continue
+    fi
+    text=$(cat "$f")
+    if ! send_telegram "$text"; then
+      set_last_error "Telegram send failed (HTTP ${TG_HTTP:-none}), text kept in $TG_QUEUE_DIR"
+      say "Telegram: send failed (HTTP ${TG_HTTP:-none}), text kept and will retry"
+      return 1
+    fi
+    # Remove the file first, then save the marker. A crash between the two
+    # sends nothing twice.
+    rm -f "$f"
+    printf '%s\n' "$seq" > "$STATE_DIR/tg_sent.tmp"
+    mv -f "$STATE_DIR/tg_sent.tmp" "$STATE_DIR/tg_sent"
+    last=$seq
+    say "Telegram: sent message $seq: $(printf '%s' "$text" | head -n 1 | cut -c1-80)"
+    sleep 1
+  done
+  return 0
+}
+
+# Make sure a missing counter never reuses an existing queue number.
+init_tg_seq() {
+  local f n max=0
+  [ -f "$STATE_DIR/tg_seq" ] && return 0
+  for f in "$TG_QUEUE_DIR"/*.txt; do
+    [ -e "$f" ] || continue
+    n=$(basename "$f" .txt)
+    case "$n" in '' | *[!0-9]*) continue ;; esac
+    n=$((10#$n))
+    [ "$n" -gt "$max" ] && max=$n
+  done
+  printf '%s\n' "$max" > "$STATE_DIR/tg_seq"
+}
+
+# ---------------------------------------------------------------- digest
 
 covered_lines() {
   local f="$STATE_DIR/digest-$1.lines"
@@ -822,6 +998,30 @@ send_digest_day() {
   return 0
 }
 
+# Instant mode: one short summary at 23:00. The full text already went out
+# line by line, so it is not sent again.
+send_summary() {
+  local day=$1 file="$DATA_DIR/$1.txt" lines first last text
+  lines=$(line_count "$file")
+  first="-"
+  last="-"
+  if [ "$lines" -gt 0 ]; then
+    first=$(head -n 1 "$file" 2>/dev/null | cut -c1-5)
+    last=$(tail -n 1 "$file" 2>/dev/null | cut -c1-5)
+  fi
+  text="listen log summary $day
+$lines line(s) of speech.
+first $first, last $last."
+
+  if send_telegram "$text"; then
+    say "Digest: sent the $day summary to Telegram"
+    return 0
+  fi
+  set_last_error "Telegram summary failed (HTTP ${TG_HTTP:-none}), will retry"
+  say "Digest: summary send failed (HTTP ${TG_HTTP:-none}), will retry"
+  return 1
+}
+
 # Send today's text once the digest time has passed.
 check_digest() {
   local today target done_file
@@ -832,14 +1032,22 @@ check_digest() {
   done_file="$STATE_DIR/digest-$today.done"
   [ -f "$done_file" ] && return 0
 
+  if [ "$MODE" = "instant" ]; then
+    if send_summary "$today"; then
+      mark_digest_done "$today"
+    fi
+    return 0
+  fi
+
   if send_digest_day "$today"; then
     mark_digest_done "$today"
   fi
 }
 
-# Catch up on yesterday: a missed digest, and chunks recorded after 23:00.
+# Daily mode: catch up on yesterday.
 check_previous_day() {
   local y
+  [ "$MODE" = "daily" ] || return 0
   y=$(date -d yesterday +%F)
   [ -f "$DATA_DIR/$y.txt" ] || return 0
   if [ ! -f "$STATE_DIR/digest-$y.done" ] ||
@@ -850,10 +1058,184 @@ check_previous_day() {
   fi
 }
 
+# ---------------------------------------------------------------- cleanup
+
+# Remove old audio that is no longer needed: temp files, kept audio and
+# rejected files. Queue audio is never touched here, because it may not
+# have been transcribed yet.
+cleanup_old_audio() {
+  local hours f total=0 n=0 size
+  hours=${AUDIO_MAX_AGE_HOURS:-24}
+  case "$hours" in '' | *[!0-9]*) hours=24 ;; esac
+
+  for f in "$TMP_DIR"/*.m4a "$TMP_DIR"/*.mp3 "$FAILED_DIR"/*.m4a "$DATA_DIR"/audio/*/*.m4a; do
+    [ -f "$f" ] || continue
+    if [ -n "$(find "$f" -mmin +$((hours * 60)) 2>/dev/null)" ]; then
+      size=$(file_size "$f")
+      rm -f "$f"
+      total=$((total + size))
+      n=$((n + 1))
+    fi
+  done
+  say "Audio cleanup: removed $n old file(s) older than ${hours}h, freed $(human_bytes "$total")"
+}
+
+# ---------------------------------------------------------------- queue work
+
+# Write a small text file that says why a chunk was rejected for good.
+write_reason() {
+  local name=$1 day=$2 hhmm=$3 reason=$4
+  mkdir -p "$FAILED_DIR"
+  printf '%s day=%s time=%s reason=%s\n' "$(date '+%F %T')" "$day" "$hhmm" "$reason" \
+    > "$FAILED_DIR/$(basename "$name").reason"
+}
+
+process_queue() {
+  local meta name audio day hhmm secs upload size rc today max_seconds dur text
+  today=$(date +%F)
+  check_queue_limits
+
+  for meta in "$QUEUE_DIR"/*.meta; do
+    [ -e "$meta" ] || return 0
+    name=${meta%.meta}
+    audio="$name.m4a"
+    if [ ! -f "$audio" ]; then
+      log "queue: audio missing for $(basename "$meta"), removing the entry"
+      rm -f "$meta"
+      continue
+    fi
+
+    IFS='|' read -r day hhmm secs < "$meta"
+
+    if [ "${MAX_REQUESTS_PER_DAY:-0}" -gt 0 ] &&
+      [ "$(get_count "$today" requests)" -ge "$MAX_REQUESTS_PER_DAY" ]; then
+      log "queue: daily request budget reached, $(queue_count) chunk(s) wait for tomorrow"
+      return 0
+    fi
+
+    max_seconds=$(provider_max_seconds)
+    dur=$(probe_seconds "$audio")
+    if [ -z "$dur" ]; then
+      log "queue: cannot read $(basename "$audio"), kept for retry"
+      set_last_error "cannot read $(basename "$audio")"
+      return 0
+    fi
+
+    # Chunks from an older version (or a longer setting) are cut into pieces.
+    if gt "$dur" "$((max_seconds + 5))"; then
+      split_chunk "$name" "$day" "$hhmm" "$dur"
+      return 0
+    fi
+
+    upload=$(prepare_upload "$audio" "$max_seconds") || {
+      log "queue: cannot shorten $(basename "$audio") to ${max_seconds}s, kept for retry"
+      set_last_error "cannot shorten $(basename "$audio")"
+      return 0
+    }
+
+    size=$(file_size "$upload")
+    if [ "$size" -gt "$MAX_UPLOAD_BYTES" ]; then
+      ffmpeg -y -hide_banner -loglevel error -i "$upload" -vn -ac 1 -ar 16000 \
+        -b:a 32k "$TMP_DIR/upload.mp3" 2>>"$LOG_FILE"
+      [ -s "$TMP_DIR/upload.mp3" ] && upload="$TMP_DIR/upload.mp3"
+      if [ "$(file_size "$upload")" -gt "$MAX_UPLOAD_BYTES" ]; then
+        say "queue: $(basename "$audio") is still too big, audio deleted"
+        set_last_error "$(basename "$audio") is bigger than $((MAX_UPLOAD_BYTES / 1000000)) MB"
+        write_reason "$name" "$day" "$hhmm" "too big for the upload limit"
+        rm -f "$TMP_DIR/upload.mp3"
+        if [ "${KEEP_AUDIO:-0}" = "1" ]; then
+          mkdir -p "$FAILED_DIR"
+          mv -f "$audio" "$FAILED_DIR/" 2>/dev/null
+        else
+          rm -f "$audio"
+        fi
+        rm -f "$meta"
+        continue
+      fi
+    fi
+
+    # Wi-Fi only: keep the chunk in the queue until the phone is on Wi-Fi.
+    if ! check_upload_allowed; then
+      [ "$upload" != "$audio" ] && rm -f "$upload"
+      rm -f "$TMP_DIR/upload.mp3"
+      return 0
+    fi
+
+    # One OVH request every 31 s. Leave the rest for the next loop.
+    if [ "$PROVIDER" = "ovh" ] && ! wait_for_ovh_slot; then
+      [ "$upload" != "$audio" ] && rm -f "$upload"
+      rm -f "$TMP_DIR/upload.mp3"
+      return 0
+    fi
+
+    transcribe_file "$upload"
+    rc=$?
+
+    if [ "$upload" != "$audio" ]; then rm -f "$upload"; fi
+    rm -f "$TMP_DIR/upload.mp3"
+
+    case "$rc" in
+      0)
+        text=$(printf '%s' "$TRANSCRIPT" | tr '\n\r\t' '   ' |
+          sed 's/  */ /g; s/^ *//; s/ *$//')
+        if [ -n "$text" ]; then
+          printf '%s %s\n' "$hhmm" "$text" >> "$DATA_DIR/$day.txt"
+          add_count "$day" transcribed 1
+          say "Text [$hhmm]: $text"
+          if [ "$MODE" = "instant" ]; then
+            if ! tg_enqueue "$hhmm $text"; then
+              set_last_error "cannot save the text to the Telegram queue, audio kept"
+              say "Cannot save the text for Telegram; audio kept for retry"
+              return 0
+            fi
+          fi
+        else
+          say "queue: $(provider_name) heard no speech in $(basename "$audio"), no line added"
+        fi
+        # The text is in the day file. Take the chunk out of the queue before
+        # the send, so a restart cannot transcribe and send it again.
+        if [ "${KEEP_AUDIO:-0}" = "1" ]; then
+          mkdir -p "$DATA_DIR/audio/$day"
+          mv -f "$audio" "$DATA_DIR/audio/$day/" 2>/dev/null
+        else
+          rm -f "$audio"
+        fi
+        rm -f "$meta"
+        if [ -n "$text" ] && [ "$MODE" = "instant" ]; then
+          tg_flush || true
+        fi
+        ;;
+      2)
+        set_last_error "$(provider_name) HTTP ${API_HTTP:-none}: audio kept in queue, will retry"
+        say "queue: HTTP ${API_HTTP:-none} for $(basename "$audio"), kept for retry"
+        return 0
+        ;;
+      3)
+        set_last_error "Groq rejected the key (HTTP ${GROQ_HTTP}): check $GROQ_KEY_FILE"
+        say "queue: key problem HTTP ${GROQ_HTTP}, stopped sending"
+        return 0
+        ;;
+      *)
+        set_last_error "$(provider_name) refused $(basename "$audio") (HTTP ${API_HTTP}), audio deleted"
+        say "queue: HTTP ${API_HTTP} for $(basename "$audio"), rejected for good; audio deleted"
+        write_reason "$name" "$day" "$hhmm" "$(provider_name) HTTP ${API_HTTP}"
+        if [ "${KEEP_AUDIO:-0}" = "1" ]; then
+          mkdir -p "$FAILED_DIR"
+          mv -f "$audio" "$FAILED_DIR/" 2>/dev/null
+        else
+          rm -f "$audio"
+        fi
+        rm -f "$meta"
+        ;;
+    esac
+  done
+  return 0
+}
+
 # ---------------------------------------------------------------- test
 
 run_test() {
-  local secs=${1:-60} out start rc today max_seconds upload wait
+  local secs=${1:-60} out start rc today max_seconds wait
   case "$secs" in
     '' | *[!0-9]*) die "--test needs seconds, for example: ./listen.sh --test 60" ;;
   esac
@@ -864,10 +1246,14 @@ run_test() {
     ovh | groq) : ;;
     *) die "PROVIDER must be ovh or groq in config.sh" ;;
   esac
+  case "$MODE" in
+    instant | daily) : ;;
+    *) die "MODE must be instant or daily in config.sh" ;;
+  esac
   if [ "$PROVIDER" = "groq" ]; then
     load_groq_key
   fi
-  mkdir -p "$DATA_DIR" "$TMP_DIR" "$STATE_DIR" "$QUEUE_DIR" "$FAILED_DIR"
+  mkdir -p "$DATA_DIR" "$TMP_DIR" "$STATE_DIR" "$QUEUE_DIR" "$FAILED_DIR" "$TG_QUEUE_DIR"
 
   max_seconds=$(provider_max_seconds)
   if [ "$secs" -gt "$max_seconds" ]; then
@@ -875,68 +1261,135 @@ run_test() {
     secs=$max_seconds
   fi
 
+  echo
+  echo "listen log test - every step is printed below"
+  echo
+  echo "[1/8] Commands"
+  echo "  curl: $(command -v curl 2>/dev/null || echo missing)"
+  echo "  jq: $(command -v jq 2>/dev/null || echo missing)"
+  echo "  ffmpeg: $(command -v ffmpeg 2>/dev/null || echo missing)"
+  echo "  ffprobe: $(command -v ffprobe 2>/dev/null || echo missing)"
+  echo "  termux-microphone-record: $(command -v termux-microphone-record 2>/dev/null || echo missing)"
+  echo "  Termux:API state: $(mic_state)"
+
   out="$TMP_DIR/test-$(date +%Y%m%d-%H%M%S).m4a"
+  echo
+  echo "[2/8] Recording file"
+  echo "  path: $out"
+
   start=$(date +%s)
-  echo "Recording ${secs} seconds... speak now."
+  echo
+  echo "[3/8] Recording ${secs} seconds... speak now."
   if ! record_chunk "$out" "$secs"; then
+    echo
+    echo "TEST STOPPED: the recorder did not start or wrote no file."
     rm -f "$out"
-    die "Recording failed. Allow the microphone for Termux:API in Android settings."
+    echo "The steps above say which part failed."
+    exit 1
   fi
-  echo "Recorded $(($(date +%s) - start)) seconds."
+  echo "  recorded in $(($(date +%s) - start)) seconds"
 
+  echo
+  echo "[4/8] Reading the file with ffmpeg"
   if ! analyse_audio "$out"; then
+    echo "  ffmpeg cannot read this file."
+    echo "  path: $out"
+    echo "  size: $(file_size "$out") bytes"
+    diagnose_mic "" format
     rm -f "$out"
-    die "Cannot read the recording. See $LOG_FILE"
+    exit 1
   fi
-  printf 'Audio:  %s s\nSilence: %s s (%s%%)\n' "$A_DURATION" "$A_SILENT" \
+  printf '  length: %ss\n' "$A_DURATION"
+  printf '  format: %s, %s Hz, %s channel(s), %s bytes\n' \
+    "$A_CODEC" "$A_RATE" "$A_CHANNELS" "$A_BYTES"
+
+  echo
+  echo "[5/8] Loudness and silence"
+  printf '  mean loudness: %s dB\n' "$A_MEAN_DB"
+  printf '  peak loudness: %s dB\n' "$A_MAX_DB"
+  printf '  silence (below %s dB for %ss): %ss of %ss (%s%%)\n' \
+    "$SILENCE_THRESHOLD_DB" "$SILENCE_MIN_SECONDS" "$A_SILENT" "$A_DURATION" \
     "$(awk -v r="$A_RATIO" 'BEGIN { printf "%.0f", r * 100 }')"
+  if awk -v m="$A_MEAN_DB" 'BEGIN { exit !(m < -60) }'; then
+    echo "  The phone heard almost nothing. Check the microphone and the room."
+  fi
   if [ "$A_RATIO" != "0" ] && is_mostly_silent; then
-    echo "Normal mode would skip this chunk as silence. Transcribing anyway."
+    echo "  Normal mode would skip this chunk as silence. Transcribing anyway."
   fi
 
+  echo
+  echo "[6/8] Upload check"
+  if [ "$PROVIDER" = "ovh" ]; then
+    echo "  provider: OVH (free, no key)"
+    echo "  model: $OVH_MODEL (fallback $OVH_MODEL_FALLBACK)"
+  else
+    echo "  provider: Groq"
+    echo "  model: $GROQ_MODEL"
+  fi
+  if [ "${ALLOW_CELLULAR:-0}" = "1" ]; then
+    echo "  network: mobile data is allowed (ALLOW_CELLULAR=1)"
+  else
+    echo "  network: Wi-Fi only (ALLOW_CELLULAR=0)"
+  fi
+  if ! check_upload_allowed; then
+    echo "  Not on Wi-Fi. Nothing was uploaded."
+    echo "  Connect the phone to Wi-Fi and run the test again,"
+    echo "  or set ALLOW_CELLULAR=1 in config.sh to allow mobile data."
+    rm -f "$out"
+    echo "Test audio deleted."
+    exit 0
+  fi
   if [ "$PROVIDER" = "ovh" ] && ! wait_for_ovh_slot; then
     wait=$(($(cat "$STATE_DIR/ovh_next_at" 2>/dev/null || echo 0) - $(date +%s)))
     [ "$wait" -gt 0 ] && [ "$wait" -le 60 ] || wait=31
-    echo "Waiting ${wait}s for the OVH rate limit (2 requests a minute)..."
+    echo "  Waiting ${wait}s for the OVH rate limit (2 requests a minute)..."
     sleep "$wait"
   fi
 
-  echo "Transcribing with $(provider_name)..."
+  echo
+  echo "[7/8] Upload and reply"
   transcribe_file "$out"
   rc=$?
   today=$(date +%F)
 
+  echo
+  echo "[8/8] Result"
   case "$rc" in
     0)
       if [ -n "$TRANSCRIPT" ]; then
         printf '\n--- text ---\n%s\n------------\n' "$TRANSCRIPT"
       else
-        echo "$(provider_name) heard no speech in this recording."
+        echo "No text."
+        echo "Reason: the service returned an empty transcript."
+        echo "The audio has no speech that Whisper could recognise."
+        echo "Mean loudness was ${A_MEAN_DB} dB, with ${A_SILENT}s of silence."
       fi
       ;;
     2)
-      rm -f "$out"
-      die "$(provider_name) or the network failed (HTTP ${API_HTTP:-none}). Try again in a minute."
+      echo "No text."
+      echo "Reason: the network or the service failed. The audio was not transcribed."
       ;;
     3)
-      rm -f "$out"
-      die "Groq rejected the key (HTTP ${GROQ_HTTP}). Check $GROQ_KEY_FILE with ./keys.sh"
+      echo "No text."
+      echo "Reason: Groq rejected the key (HTTP ${GROQ_HTTP}). Check $GROQ_KEY_FILE with ./keys.sh"
       ;;
     *)
-      rm -f "$out"
-      die "$(provider_name) refused the file (HTTP ${API_HTTP}). See $LOG_FILE"
+      echo "No text."
+      echo "Reason: the service refused this file (HTTP ${API_HTTP})."
       ;;
   esac
 
   rm -f "$out"
+  echo
+  echo "Test audio deleted. This test did not send anything to Telegram"
+  echo "and did not add a line to your day file."
   if [ "${MAX_REQUESTS_PER_DAY:-0}" -gt 0 ]; then
-    echo
     echo "Requests left today: $((MAX_REQUESTS_PER_DAY - $(get_count "$today" requests))) of $MAX_REQUESTS_PER_DAY"
   else
-    echo
     echo "Requests today: $(get_count "$today" requests) (no daily cap)"
   fi
-  echo "Test audio deleted. Nothing was added to your day file."
+  [ "$rc" -eq 0 ] || exit 1
+  return 0
 }
 
 # ---------------------------------------------------------------- stop
@@ -981,12 +1434,14 @@ usage() {
 listen log - record, transcribe and send what your phone hears.
 
   ./listen.sh              start recording (runs until you stop it)
-  ./listen.sh --test 60    record 60 seconds, transcribe, print the text
+  ./listen.sh --test 60    record 60 seconds, transcribe, print every step
   ./listen.sh --stop       stop the recorder
   ./listen.sh --status     show the status
   ./listen.sh --help       show this help
 
 Settings: config.sh (PROVIDER=ovh is free and needs no key)
+          MODE=instant sends each line at once; MODE=daily sends at 23:00
+          ALLOW_CELLULAR=0 uploads on Wi-Fi only
 Keys:     ~/.tg_token, and ~/.groq_key only for the optional Groq backup
 EOF
 }
@@ -999,12 +1454,17 @@ main() {
     ovh | groq) : ;;
     *) die "PROVIDER must be ovh or groq in config.sh" ;;
   esac
+  case "$MODE" in
+    instant | daily) : ;;
+    *) die "MODE must be instant or daily in config.sh" ;;
+  esac
   if [ "$PROVIDER" = "groq" ]; then
     load_groq_key
   fi
   load_tg_token
-  mkdir -p "$DATA_DIR" "$QUEUE_DIR" "$TMP_DIR" "$FAILED_DIR" "$STATE_DIR"
-  rm -f "$TMP_DIR"/*
+  mkdir -p "$DATA_DIR" "$QUEUE_DIR" "$TMP_DIR" "$FAILED_DIR" "$STATE_DIR" "$TG_QUEUE_DIR"
+  rm -f "$TMP_DIR"/upload-*
+  init_tg_seq
 
   old=""
   [ -f "$PID_FILE" ] && old=$(cat "$PID_FILE" 2>/dev/null)
@@ -1020,12 +1480,14 @@ main() {
   trap 'on_exit; exit 0' INT TERM HUP
 
   termux-wake-lock >/dev/null 2>&1
-  log "started (pid $$, provider ${PROVIDER}, ${CHUNK_SECONDS}s chunks, digest ${DIGEST_TIME})"
+  log "started (pid $$, provider ${PROVIDER}, ${CHUNK_SECONDS}s chunks, mode ${MODE}, digest ${DIGEST_TIME}, cellular ${ALLOW_CELLULAR})"
+  cleanup_old_audio
 
   # Remove count files older than two weeks.
   find "$STATE_DIR" -maxdepth 1 -type f -mtime +14 -delete 2>/dev/null
 
   while [ ! -f "$STOP_FLAG" ]; do
+    tg_flush || true
     check_previous_day
     process_queue
     check_digest
@@ -1066,11 +1528,11 @@ main() {
 
     if [ "$A_RATIO" != "0" ] && is_mostly_silent; then
       add_count "$(date +%F)" skipped 1
-      log "skipped ${A_DURATION}s chunk: ${A_RATIO} silence"
+      say "Skipped ${A_DURATION}s chunk: $(awk -v r="$A_RATIO" 'BEGIN { printf "%.0f", r * 100 }')% silence, mean ${A_MEAN_DB} dB"
       rm -f "$out"
     else
       if enqueue_chunk "$out" "$start"; then
-        log "recorded ${A_DURATION}s chunk: ${A_RATIO} silence"
+        log "recorded ${A_DURATION}s chunk: ${A_RATIO} silence, mean ${A_MEAN_DB} dB"
       else
         log "cannot move the chunk into the queue, deleting it"
         rm -f "$out"
@@ -1078,6 +1540,7 @@ main() {
     fi
 
     process_queue
+    tg_flush || true
     check_digest
   done
 
