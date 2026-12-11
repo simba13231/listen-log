@@ -1,13 +1,13 @@
 # listen log
 
 An always-on voice recorder for Android, built from plain bash scripts for Termux.
-It records what the phone hears in 10-minute chunks, skips the silent chunks,
-turns the speech into text with the free Groq Whisper API, and sends the day's
-text to your Telegram bot at 23:00.
+It records what the phone hears in 60-second chunks, skips the silent chunks,
+turns the speech into text with the **free OVH Whisper API**, and sends the
+day's text to your Telegram bot at 23:00.
 
-No PC. No root. No paid service.
+No PC. No root. No paid service. **No account and no key for transcription.**
 
-Audio leaves the phone only to Groq. Text leaves the phone only to Telegram.
+Audio leaves the phone only to OVH. Text leaves the phone only to Telegram.
 Everything else stays in `~/listen` on the phone.
 
 ---
@@ -18,7 +18,6 @@ Everything else stays in `~/listen` on the phone.
 - **Termux** from F-Droid: <https://f-droid.org/packages/com.termux/>
 - **Termux:API** from F-Droid: <https://f-droid.org/packages/com.termux.api/>
 - **Termux:Boot** from F-Droid: <https://f-droid.org/packages/com.termux.boot/>
-- A free Groq account.
 - Telegram on the phone.
 
 **Use the F-Droid versions of all three apps.** The Play Store build of Termux
@@ -62,21 +61,7 @@ chmod +x listen.sh status.sh keys.sh install.sh
 
 If `git clone` says "command not found", run step 2 again.
 
-## 5. Get a free Groq key
-
-1. In the phone browser, open <https://console.groq.com>.
-2. Tap **Sign up**. Use Google or an email address. It is free.
-3. After you log in, open **API Keys** in the left menu.
-4. Tap **Create API Key**. Name it `listen-log`.
-5. Copy the key. It starts with `gsk_`. Groq shows it only once.
-
-The free tier gives about **100 transcription requests** and **2 hours of
-audio** per day (from 2026-12-14). One 10-minute chunk is one request. So the
-free tier fits 12 full chunks a day. listen log stops recording when that audio
-budget is full, and starts again at midnight. See
-[Free quota](#free-quota).
-
-## 6. Get a Telegram bot token
+## 5. Get a Telegram bot token
 
 1. In Telegram, search for **@BotFather** and open it.
 2. Send `/newbot`.
@@ -89,38 +74,33 @@ budget is full, and starts again at midnight. See
 The chat id is already set to `8328131204` in `config.sh`. To send the text to
 another chat, change `TG_CHAT_ID` in `config.sh`.
 
-## 7. Save the two keys
+## 6. Save the Telegram token
 
 ```bash
 ./keys.sh
 ```
 
-Paste the Groq key at the first question, press Enter.
-Paste the Telegram token at the second question, press Enter.
+Paste the Telegram token at the first question, press Enter.
+The second question asks for a Groq key. **Press Enter to skip it.** OVH needs
+no key, so you do not need a Groq account.
 
-The script writes two files on the phone:
+The script writes `~/.tg_token` with permission `600`, so only Termux can read
+it. The token is never in the code and never in the git repo.
 
-- `~/.groq_key`
-- `~/.tg_token`
-
-Both get permission `600`, so only Termux can read them. The keys are never in
-the code and never in the git repo. You can replace a key at any time by
-running `./keys.sh` again.
-
-## 8. Test it
+## 7. Test it
 
 ```bash
 ./listen.sh --test 60
 ```
 
 Speak for 60 seconds. Termux prints the audio length, the silence part, and the
-text that Groq heard. It takes about a minute.
+text that OVH heard. It takes about a minute.
 
 The test deletes its audio and does not add the text to your day file.
 
 If the test fails, see [Problems](#problems).
 
-## 9. Start it
+## 8. Start it
 
 ```bash
 ./listen.sh
@@ -132,7 +112,7 @@ Keep Termux alive: press the **Home** button, do not swipe Termux away from the
 recent apps list. A notification says Termux holds a wake lock. That is normal
 and it keeps Android from sleeping the recorder.
 
-## 10. Start it automatically at boot
+## 9. Start it automatically at boot
 
 ```bash
 ./install.sh
@@ -155,7 +135,7 @@ If it says "not running" after a reboot, see [Problems](#problems).
 
 ```bash
 cd ~/listen-log
-./listen.sh --status     # is it alive, how much is left today, last error
+./listen.sh --status     # is it alive, what is in the queue, last error
 ./listen.sh --stop       # stop recording and release the wake lock
 ./listen.sh              # start again
 ```
@@ -168,11 +148,14 @@ listen log status
   state:           running (pid 12345)
   running for:     2h 05m
   microphone:      recording now
-  chunks today:    7 recorded, 12 skipped as silence
-  transcribed:     6 chunks
-  requests left:   94 of 100 today
-  audio left:      58m of 2h 00m today
-  queue:           1 chunk(s) waiting to transcribe
+  provider:        ovh (whisper-large-v3, free, no key)
+  chunk length:    60s
+  chunks today:    120 recorded, 12 skipped as silence
+  transcribed:     118 chunks
+  requests today:  120 (no daily cap)
+  audio today:     1h 58m today (no daily cap)
+  next upload:     ready (limit: 2 requests a minute)
+  queue:           2 chunk(s), 0.9 MB
   digest:          not sent yet (set for 23:00)
   last error:      none
   log file:        /data/data/com.termux/files/home/listen/listen.log
@@ -180,15 +163,15 @@ listen log status
 
 ## What it does
 
-1. Records one chunk with `termux-microphone-record`, 10 minutes by default.
-   The audio is a mono AAC `.m4a` file at 64 kbit/s.
+1. Records one chunk with `termux-microphone-record`, 60 seconds by default.
+   The audio is a mono AAC `.m4a` file at 64 kbit/s, about 480 KB.
 2. Runs `ffmpeg` silence detection on the chunk. If at least 90% of it is
    quieter than -40 dB, the chunk is deleted and counted as skipped. This
-   saves your free quota.
-3. Moves a chunk with speech into `~/listen/queue/` and asks Groq to
-   transcribe it with `whisper-large-v3-turbo`.
+   saves data and queue space.
+3. Moves a chunk with speech into `~/listen/queue/` and asks OVH to transcribe
+   it with `whisper-large-v3`.
 4. Adds one line to `~/listen/2026-12-11.txt`: the time the chunk started, then
-   the text.
+   the text. An empty transcript adds no line.
 5. Deletes the audio after a good transcription. Set `KEEP_AUDIO=1` in
    `config.sh` to keep the audio in `~/listen/audio/<day>/` instead.
 6. At 23:00, sends the day file to Telegram in pieces under 4000 characters, in
@@ -199,26 +182,64 @@ listen log status
 Every step is inside a loop with a trap and a queue. One failed chunk or one
 network error never stops the loop.
 
-### HTTP 429 and the queue
+### OVH is free and needs no key
 
-Groq answers `429 Too Many Requests` when a limit is reached. listen log does
-not throw the audio away. The chunk stays in `~/listen/queue/` and is tried
-again after the next chunk, and again later. Only a good transcription removes
-it. A file Groq refuses for a hard reason (for example HTTP 400) goes to
-`~/listen/failed/` with its small `.meta` file, so you can look at it later.
+OVH AI Endpoints serves Whisper for free without an account. You do not need a
+key, a card or a sign-up. The script sends no `Authorization` header.
 
-### Free quota
+The anonymous limits are:
 
-Groq's free tier from 2026-12-14: about 100 requests and 2 hours of audio per
-day. listen log counts both:
+- **60 seconds of audio per request.** So one chunk is 60 seconds. Audio from
+  an older version, or a longer chunk, is cut into 60-second pieces before
+  upload. A chunk that is only a little too long is trimmed instead.
+- **10 MB per request.** A 60-second chunk is about 480 KB, far under this.
+- **2 requests a minute, per IP and per model.** listen log sends at most one
+  request every 31 seconds, so a burst cannot trip this limit.
 
-- It sends at most `MAX_REQUESTS_PER_DAY` requests.
-- It records at most `MAX_AUDIO_SECONDS_PER_DAY` seconds of speech per day.
-  When that is reached, recording pauses and starts again at midnight.
+Two requests a minute is 2 minutes of audio a minute. That is about the same
+speed as talking. When more speech is waiting, it sits in the queue and goes
+out in order, one chunk every 31 seconds at most. A normal 60-second chunk is
+transcribed within a minute or two of being recorded.
 
-A 10-minute chunk is 600 seconds, so 2 hours of audio is 12 full chunks. Silence
-skipping means most days use less than that. If you want to record more and
-accept a queue, raise `MAX_AUDIO_SECONDS_PER_DAY` in `config.sh`.
+If OVH answers `429 Too Many Requests`, the script reads the `Retry-After`
+header, or waits 60 seconds, then carries on. The audio stays in the queue.
+A very long `Retry-After` is capped at 1 hour, so a mistake in the header
+cannot stop transcription for days.
+
+If OVH rejects the model name `whisper-large-v3`, the script tries
+`whisper-large-v3-turbo` once, then stops with a clear error in the log. The
+chunk stays in the queue.
+
+### The queue and its size guard
+
+Audio never goes away because a request failed. Only a good transcription
+deletes a chunk from the queue.
+
+The queue has a guard: when it grows past **2 GB** or **48 hours of audio**,
+whichever comes first, the oldest audio is deleted and the deletion is logged.
+48 hours is reached first (about 1.4 GB at 64 kbit/s). This only happens when
+the phone is offline for a long time, not in normal use.
+
+### Optional Groq backup
+
+OVH needs no key, but you can add a second service for bad days:
+
+1. Make a free key at <https://console.groq.com/keys>.
+2. Run `./keys.sh` and paste it at the Groq question.
+
+Then, if OVH is rate limited (HTTP 429), or OVH fails for more than 3 minutes,
+a chunk that fits Groq's 10-minute limit is sent to Groq instead. Without a
+key, the chunk simply stays in the queue for OVH. Either way, no chunk is lost.
+
+Groq is only a backup. The daily free limit on Groq is small, so do not set
+`PROVIDER="groq"` unless you know you have the quota.
+
+### Daily limits
+
+`MAX_REQUESTS_PER_DAY` and `MAX_AUDIO_SECONDS_PER_DAY` are **0** by default,
+which means **no daily limit**. OVH has no daily cap, so recording never pauses
+for a quota. Set either value to a number if you want a cap. When a cap is
+reached, recording pauses until midnight.
 
 ### Files
 
@@ -227,16 +248,15 @@ accept a queue, raise `MAX_AUDIO_SECONDS_PER_DAY` in `config.sh`.
   2026-12-11.txt     the day text, one line per chunk
   listen.log         log, rotated to listen.log.1 at 1 MB
   listen.log.1       the previous log
-  queue/             chunks waiting for Groq
-  failed/            chunks Groq refused, with their .meta file
+  queue/             chunks waiting for OVH
+  failed/            chunks OVH refused, with their .meta file
   tmp/               the chunk being recorded
   state/             counters, pid file, digest state
   audio/             only when KEEP_AUDIO=1
 ```
 
-The audio file is about 4.8 MB per 10 minutes. A full queue of 100 chunks is
-about 480 MB. The phone needs that much free space only if it is offline or out
-of quota for a long time.
+A 60-second chunk is about 480 KB. A full day of 10 hours of speech is about
+288 MB. A full queue is capped at 48 hours, about 1.4 GB.
 
 ## Settings
 
@@ -244,15 +264,23 @@ Edit `config.sh`, then restart: `./listen.sh --stop && ./listen.sh`.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `CHUNK_SECONDS` | `600` | Length of one chunk in seconds. |
+| `PROVIDER` | `ovh` | `ovh` (free, no key) or `groq` (needs a key). |
+| `CHUNK_SECONDS` | `60` | Length of one chunk in seconds. OVH allows 60. |
 | `SILENCE_THRESHOLD_DB` | `-40` | Quieter than this counts as silence. |
 | `SILENCE_MIN_SECONDS` | `2` | Shortest silence that counts. |
 | `SILENCE_RATIO` | `0.90` | Skip the chunk if this part is silence. |
 | `KEEP_AUDIO` | `0` | `1` keeps audio after transcription. |
 | `DIGEST_TIME` | `23:00` | Daily Telegram time, phone local time. |
 | `TG_CHAT_ID` | `8328131204` | Where the daily text goes. |
-| `MAX_REQUESTS_PER_DAY` | `100` | Groq request budget. |
-| `MAX_AUDIO_SECONDS_PER_DAY` | `7200` | Groq audio budget, 2 hours. |
+| `OVH_MAX_SECONDS` | `60` | Hard anonymous audio limit per request. |
+| `OVH_MIN_INTERVAL_SECONDS` | `31` | At most one OVH request in this time. |
+| `OVH_429_WAIT` | `60` | Wait after 429 when there is no Retry-After. |
+| `OVH_MAX_WAIT_SECONDS` | `3600` | Longest wait taken from Retry-After. |
+| `OVH_DOWN_MINUTES` | `3` | OVH failure time before the Groq backup. |
+| `MAX_REQUESTS_PER_DAY` | `0` | `0` = no daily request cap. |
+| `MAX_AUDIO_SECONDS_PER_DAY` | `0` | `0` = no daily audio cap. |
+| `QUEUE_MAX_BYTES` | `2000000000` | Queue size guard, about 2 GB. |
+| `QUEUE_MAX_SECONDS` | `172800` | Queue audio guard, 48 hours. |
 
 If the room is quiet and chunks are still skipped, lower
 `SILENCE_THRESHOLD_DB` to `-45`. If chunks with speech get skipped, raise it to
@@ -266,12 +294,12 @@ phone's battery screen after a day to see the real number:
 - **Battery:** about **3 to 8% per hour** while it records. The microphone and
   the AAC encoder run the whole time. Your phone, your apps and your signal
   change this. Charge it during the day, or stop it at night.
-- **Data:** about **4.8 MB per 10 minutes** of speech sent to Groq. One hour of
-  speech is about 29 MB. A full free day (2 hours) is about 58 MB. Silence
-  skipping cuts this a lot. Telegram text is a few KB per day.
+- **Data:** about **480 KB per minute** of speech sent to OVH. One hour of
+  speech is about 29 MB. Ten hours is about 288 MB. Silence skipping cuts this
+  a lot. Telegram text is a few KB per day.
 - **Storage:** audio is deleted right after a good transcription, so usually
   only the current chunk is on disk. A long offline period can fill the queue
-  (about 480 MB for 100 chunks). Day text files are tiny.
+  (capped at about 1.4 GB). Day text files are tiny.
 - **CPU:** `ffmpeg` checks each chunk for a few seconds. That is small.
 
 The wake lock keeps the CPU awake while the screen is off. Android shows a
@@ -288,13 +316,21 @@ from F-Droid, then run `pkg install termux-api` again.
 Android blocked the microphone. Go to **Settings → Apps → Termux:API →
 Permissions → Microphone → Allow**.
 
-**`Groq rejected the key (HTTP 401)`**
-The key is wrong or deleted. Make a new key at
-<https://console.groq.com/keys> and run `./keys.sh` again.
+**`OVH rate limit (HTTP 429)`**
+Normal when the queue is busy. The audio is safe in the queue and goes out
+again after the wait. Check `./listen.sh --status` for the next upload time.
+Do not start two copies of the script on the same phone.
 
-**`Groq HTTP 429`**
-Normal. The free limit was reached. The audio is safe in the queue. Check
-`./listen.sh --status` for the requests left today.
+**`OVH rejected both model names`**
+OVH changed its model list. Look at
+<https://www.ovhcloud.com/en/public-cloud/ai-endpoints/catalog/> and set
+`OVH_MODEL` in `config.sh` to the current Whisper model name. The audio waits
+in the queue until you do.
+
+**`Groq rejected the key (HTTP 401)`**
+Only used with the optional backup. Make a new key at
+<https://console.groq.com/keys> and run `./keys.sh` again, or leave the key
+out.
 
 **The test prints "no speech"**
 Speak louder or closer to the phone. The phone's microphone is at the bottom
@@ -350,8 +386,9 @@ rm -rf ~/listen
 
 ## Privacy
 
-- Audio goes to Groq's API only. Groq's free tier may use the audio to improve
-  its service; read their terms if that matters to you.
+- Audio goes to OVH's AI Endpoints API. Read their terms if that matters to
+  you.
+- If you save a Groq key, audio can also go to Groq when OVH fails.
 - Text goes to your own Telegram bot.
 - No other server sees anything.
 - The phone records other people too. Check your local law before you record
