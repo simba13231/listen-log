@@ -8,6 +8,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$SCRIPT_DIR/config.sh"
 
 QUEUE_DIR="$DATA_DIR/queue"
+TG_QUEUE_DIR="$DATA_DIR/tgqueue"
+FAILED_DIR="$DATA_DIR/failed"
 STATE_DIR="$DATA_DIR/state"
 PID_FILE="$STATE_DIR/listen.pid"
 LOG_FILE="$DATA_DIR/listen.log"
@@ -38,6 +40,16 @@ for f in "$QUEUE_DIR"/*.m4a; do
   queue_bytes=$((queue_bytes + size))
 done
 
+pending=0
+for f in "$TG_QUEUE_DIR"/*.txt; do
+  [ -e "$f" ] && pending=$((pending + 1))
+done
+
+failed=0
+for f in "$FAILED_DIR"/*.reason; do
+  [ -e "$f" ] && failed=$((failed + 1))
+done
+
 human_time() {
   local s=$1
   if [ "$s" -ge 3600 ]; then
@@ -57,10 +69,47 @@ human_bytes() {
   }'
 }
 
+wifi_text() {
+  local info=""
+  if [ "${ALLOW_CELLULAR:-0}" = "1" ]; then
+    echo "mobile data allowed (ALLOW_CELLULAR=1)"
+    return 0
+  fi
+  if command -v termux-wifi-connectioninfo >/dev/null 2>&1; then
+    if command -v timeout >/dev/null 2>&1; then
+      info=$(timeout 8 termux-wifi-connectioninfo 2>/dev/null)
+    else
+      info=$(termux-wifi-connectioninfo 2>/dev/null)
+    fi
+    if printf '%s' "$info" | tr -d ' \n' | grep -q '"supplicant_state":"COMPLETED"'; then
+      echo "on Wi-Fi"
+      return 0
+    fi
+  fi
+  if [ -r /proc/net/route ] &&
+    awk '$2 == "00000000" && $1 ~ /^(wlan|wifi|swlan|p2p)/ { f = 1 } END { exit !f }' \
+      /proc/net/route; then
+    echo "on Wi-Fi (route check)"
+    return 0
+  fi
+  echo "NOT on Wi-Fi - uploads wait"
+}
+
 case "${PROVIDER:-ovh}" in
   groq) provider="groq (${GROQ_MODEL}, key file)" ;;
   *) provider="ovh (${OVH_MODEL}, free, no key)" ;;
 esac
+
+case "${MODE:-instant}" in
+  daily) mode="daily (whole day at $DIGEST_TIME)" ;;
+  *) mode="instant (each line sent now)" ;;
+esac
+
+if [ "${KEEP_AUDIO:-0}" = "1" ]; then
+  audio_text="kept in ~/listen/audio/<day>/"
+else
+  audio_text="deleted after transcription (KEEP_AUDIO=0)"
+fi
 
 used=$(get_count requests)
 audio_used=$(get_count audio_seconds)
@@ -76,9 +125,9 @@ fi
 if [ "${MAX_AUDIO_SECONDS_PER_DAY:-0}" -gt 0 ]; then
   audio_left=$((MAX_AUDIO_SECONDS_PER_DAY - audio_used))
   [ "$audio_left" -lt 0 ] && audio_left=0
-  audio_text="$(human_time "$audio_left") left of $(human_time "$MAX_AUDIO_SECONDS_PER_DAY") today"
+  audio_total_text="$(human_time "$audio_left") left of $(human_time "$MAX_AUDIO_SECONDS_PER_DAY") today"
 else
-  audio_text="$(human_time "$audio_used") today (no daily cap)"
+  audio_total_text="$(human_time "$audio_used") today (no daily cap)"
 fi
 
 next_slot=0
@@ -89,6 +138,12 @@ if [ "$wait" -gt 0 ]; then
   upload_text="in $(human_time "$wait") (limit: 2 requests a minute)"
 else
   upload_text="ready (limit: 2 requests a minute)"
+fi
+
+if [ -f "$STATE_DIR/tg_last_ok" ]; then
+  last_ok=$(cat "$STATE_DIR/tg_last_ok" 2>/dev/null)
+else
+  last_ok="never"
 fi
 
 echo "listen log status"
@@ -114,7 +169,10 @@ else
 fi
 
 printf '  %-16s %s\n' "provider:" "$provider"
+printf '  %-16s %s\n' "mode:" "$mode"
 printf '  %-16s %s\n' "chunk length:" "${CHUNK_SECONDS}s"
+printf '  %-16s %s\n' "wifi:" "$(wifi_text)"
+printf '  %-16s %s\n' "audio:" "$audio_text"
 
 if [ "${MAX_AUDIO_SECONDS_PER_DAY:-0}" -gt 0 ] &&
   [ "$audio_used" -ge "$MAX_AUDIO_SECONDS_PER_DAY" ]; then
@@ -125,16 +183,19 @@ printf '  %-16s %s\n' "chunks today:" \
   "$(get_count recorded) recorded, $(get_count skipped) skipped as silence"
 printf '  %-16s %s\n' "transcribed:" "$(get_count transcribed) chunks"
 printf '  %-16s %s\n' "requests today:" "$requests_text"
-printf '  %-16s %s\n' "audio today:" "$audio_text"
+printf '  %-16s %s\n' "audio today:" "$audio_total_text"
 printf '  %-16s %s\n' "next upload:" "$upload_text"
 printf '  %-16s %s\n' "queue:" \
   "$queue chunk(s), $(human_bytes "$queue_bytes")"
+printf '  %-16s %s\n' "telegram:" \
+  "$pending text(s) waiting, last sent $last_ok"
+printf '  %-16s %s\n' "rejected:" "$failed chunk(s), audio deleted"
 
 done_file="$STATE_DIR/digest-$day.done"
 if [ -f "$done_file" ]; then
-  printf '  %-16s %s\n' "digest:" "sent $(cat "$done_file" 2>/dev/null)"
+  printf '  %-16s %s\n' "summary:" "sent $(cat "$done_file" 2>/dev/null)"
 else
-  printf '  %-16s %s\n' "digest:" "not sent yet (set for $DIGEST_TIME)"
+  printf '  %-16s %s\n' "summary:" "not sent yet (set for $DIGEST_TIME)"
 fi
 
 if [ -f "$STATE_DIR/last_error" ]; then
