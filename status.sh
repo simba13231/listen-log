@@ -28,8 +28,14 @@ get_count() {
 }
 
 queue=0
+queue_bytes=0
 for f in "$QUEUE_DIR"/*.meta; do
   [ -e "$f" ] && queue=$((queue + 1))
+done
+for f in "$QUEUE_DIR"/*.m4a; do
+  [ -e "$f" ] || continue
+  size=$(wc -c < "$f" 2>/dev/null || echo 0)
+  queue_bytes=$((queue_bytes + size))
 done
 
 human_time() {
@@ -43,12 +49,47 @@ human_time() {
   fi
 }
 
+human_bytes() {
+  awk -v b="$1" 'BEGIN {
+    if (b >= 1000000000) printf "%.1f GB", b / 1000000000
+    else if (b >= 1000000) printf "%.1f MB", b / 1000000
+    else printf "%.0f KB", b / 1000
+  }'
+}
+
+case "${PROVIDER:-ovh}" in
+  groq) provider="groq (${GROQ_MODEL}, key file)" ;;
+  *) provider="ovh (${OVH_MODEL}, free, no key)" ;;
+esac
+
 used=$(get_count requests)
-left=$((MAX_REQUESTS_PER_DAY - used))
-[ "$left" -lt 0 ] && left=0
 audio_used=$(get_count audio_seconds)
-audio_left=$((MAX_AUDIO_SECONDS_PER_DAY - audio_used))
-[ "$audio_left" -lt 0 ] && audio_left=0
+
+if [ "${MAX_REQUESTS_PER_DAY:-0}" -gt 0 ]; then
+  left=$((MAX_REQUESTS_PER_DAY - used))
+  [ "$left" -lt 0 ] && left=0
+  requests_text="$left of $MAX_REQUESTS_PER_DAY today"
+else
+  requests_text="$used today (no daily cap)"
+fi
+
+if [ "${MAX_AUDIO_SECONDS_PER_DAY:-0}" -gt 0 ]; then
+  audio_left=$((MAX_AUDIO_SECONDS_PER_DAY - audio_used))
+  [ "$audio_left" -lt 0 ] && audio_left=0
+  audio_text="$(human_time "$audio_left") left of $(human_time "$MAX_AUDIO_SECONDS_PER_DAY") today"
+else
+  audio_text="$(human_time "$audio_used") today (no daily cap)"
+fi
+
+next_slot=0
+[ -f "$STATE_DIR/ovh_next_at" ] && next_slot=$(cat "$STATE_DIR/ovh_next_at" 2>/dev/null)
+case "$next_slot" in '' | *[!0-9]*) next_slot=0 ;; esac
+wait=$((next_slot - $(date +%s)))
+if [ "$wait" -gt 0 ]; then
+  upload_text="in $(human_time "$wait") (limit: 2 requests a minute)"
+else
+  upload_text="ready (limit: 2 requests a minute)"
+fi
 
 echo "listen log status"
 echo
@@ -72,17 +113,22 @@ else
   printf '  %-16s %s\n' "microphone:" "idle"
 fi
 
-if [ "$audio_used" -ge "$MAX_AUDIO_SECONDS_PER_DAY" ]; then
-  printf '  %-16s %s\n' "recording:" "paused until midnight (audio budget full)"
+printf '  %-16s %s\n' "provider:" "$provider"
+printf '  %-16s %s\n' "chunk length:" "${CHUNK_SECONDS}s"
+
+if [ "${MAX_AUDIO_SECONDS_PER_DAY:-0}" -gt 0 ] &&
+  [ "$audio_used" -ge "$MAX_AUDIO_SECONDS_PER_DAY" ]; then
+  printf '  %-16s %s\n' "recording:" "paused until midnight (audio cap full)"
 fi
 
 printf '  %-16s %s\n' "chunks today:" \
   "$(get_count recorded) recorded, $(get_count skipped) skipped as silence"
 printf '  %-16s %s\n' "transcribed:" "$(get_count transcribed) chunks"
-printf '  %-16s %s\n' "requests left:" "$left of $MAX_REQUESTS_PER_DAY today"
-printf '  %-16s %s\n' "audio left:" \
-  "$(human_time "$audio_left") of $(human_time "$MAX_AUDIO_SECONDS_PER_DAY") today"
-printf '  %-16s %s\n' "queue:" "$queue chunk(s) waiting to transcribe"
+printf '  %-16s %s\n' "requests today:" "$requests_text"
+printf '  %-16s %s\n' "audio today:" "$audio_text"
+printf '  %-16s %s\n' "next upload:" "$upload_text"
+printf '  %-16s %s\n' "queue:" \
+  "$queue chunk(s), $(human_bytes "$queue_bytes")"
 
 done_file="$STATE_DIR/digest-$day.done"
 if [ -f "$done_file" ]; then
